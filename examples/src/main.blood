@@ -1,0 +1,139 @@
+/// Runnable examples demonstrating `blood-avro`: schema parsing, Parsing Canonical Form
+/// and CRC-64-AVRO fingerprints, binary encoding/decoding, schema evolution, and Object
+/// Container Files (in-memory and on-disk via `avro.io`).
+namespace avro.examples
+
+/// Runs the schema parsing, canonical form, and Rabin fingerprint example.
+pub fn example_schema_and_fingerprint() -> str fails { avro.Error } {
+    let schema = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "User",
+        "namespace": "example.avro",
+        "doc": "A user record",
+        "fields": [
+            {"name": "name", "type": "string"},
+            {"name": "favorite_number", "type": ["int", "null"], "default": 0}
+        ]
+    }"#)?
+    let pcf = avro.canonical_form(schema)?
+    let fp = avro.rabin_fingerprint(schema)?
+    "pcf=$pcf fp=$fp"
+}
+
+/// Runs the binary encode/decode round-trip example.
+pub fn example_binary_roundtrip() -> avro.Value fails { avro.Error } {
+    let schema = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "Event",
+        "namespace": "example.avro",
+        "fields": [
+            {"name": "id", "type": "long"},
+            {"name": "tags", "type": {"type": "array", "items": "string"}},
+            {"name": "payload", "type": ["null", "bytes"], "default": null}
+        ]
+    }"#)?
+    let datum = avro.Value.Record([
+        avro.RecordField.new("id", .Long(42)),
+        avro.RecordField.new("tags", .Array([.String("alpha"), .String("beta")])),
+        avro.RecordField.new("payload", avro.Value.union_branch(1, .Bytes(std.bytes.of_str("hello")))),
+    ])
+    let wire = avro.encode(schema, datum)?
+    avro.decode(schema, wire)?
+}
+
+/// Runs the schema evolution (writer -> reader) example: int->long promotion, field
+/// reordering, alias matching, extra writer field skipping, and reader field default.
+pub fn example_schema_evolution() -> avro.Value fails { avro.Error } {
+    let writer = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "Metric",
+        "fields": [
+            {"name": "count", "type": "int"},
+            {"name": "legacy_note", "type": "string"}
+        ]
+    }"#)?
+    let reader = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "Metric",
+        "fields": [
+            {"name": "source", "type": "string", "default": "unknown"},
+            {"name": "total", "type": "long", "aliases": ["count"]}
+        ]
+    }"#)?
+    let written = avro.Value.Record([
+        avro.RecordField.new("count", .Int(100)),
+        avro.RecordField.new("legacy_note", .String("dropped by reader")),
+    ])
+    let wire = avro.encode(writer, written)?
+    avro.decode_resolved(writer, reader, wire)?
+}
+
+/// Runs the in-memory Object Container File example with Deflate compression.
+pub fn example_container_memory() -> avro.ContainerData fails { avro.Error } {
+    let schema = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "Point",
+        "fields": [
+            {"name": "x", "type": "double"},
+            {"name": "y", "type": "double"}
+        ]
+    }"#)?
+    let values: Vec<avro.Value> = [
+        avro.Value.Record([avro.RecordField.new("x", .Double(1.5)), avro.RecordField.new("y", .Double(-2.5))]),
+        avro.Value.Record([avro.RecordField.new("x", .Double(3.0)), avro.RecordField.new("y", .Double(4.0))]),
+    ]
+    let ocf = avro.write_container(
+        schema,
+        values,
+        avro.ContainerOptions { codec: .Deflate, block_size: 1 },
+    )?
+    avro.read_container(ocf)?
+}
+
+/// Runs the filesystem Object Container File example using `avro.io`.
+pub fn example_file_roundtrip(path: str) -> avro.ContainerData needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    let schema = avro.parse_schema(r#"{
+        "type": "record",
+        "name": "LogLine",
+        "fields": [
+            {"name": "ts", "type": "long"},
+            {"name": "msg", "type": "string"}
+        ]
+    }"#)?
+    let rows: Vec<avro.Value> = [
+        .Record([avro.RecordField.new("ts", .Long(1700000001)), avro.RecordField.new("msg", .String("started"))]),
+        .Record([avro.RecordField.new("ts", .Long(1700000002)), avro.RecordField.new("msg", .String("ready"))]),
+    ]
+    avro.io.write_file(path, schema, rows, avro.ContainerOptions { codec: .Snappy, block_size: 1 })?
+    avro.io.read_file(path)?
+}
+
+/// Entrypoint running all `blood-avro` examples and printing a concise summary.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let info = example_schema_and_fingerprint()?
+        std.sys.Stdio.write_out("1. schema: $info\n")?
+
+        let rt = example_binary_roundtrip()?
+        std.sys.Stdio.write_out("2. binary: ${std.text.show(rt)}\n")?
+
+        let evolved = example_schema_evolution()?
+        std.sys.Stdio.write_out("3. evolved: ${std.text.show(evolved)}\n")?
+
+        let data = example_container_memory()?
+        std.sys.Stdio.write_out("4. container: codec=${data.header.codec.name()} count=${data.values.len()}\n")?
+
+        let file_data = provide { std.sys.MemFs } { example_file_roundtrip("logs.avro")? }
+        std.sys.Stdio.write_out("5. file: codec=${file_data.header.codec.name()} count=${file_data.values.len()}\n")?
+        0
+    } catch {
+        avro.Error { kind, message, offset } => {
+            std.sys.Stdio.eprintln("avro error (${std.text.show(kind)} at $offset): $message")
+            1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1
+        },
+    }
+}

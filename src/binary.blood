@@ -1,0 +1,630 @@
+/// Apache Avro binary encoding, bounded decoding, and zero-allocation skipping.
+namespace avro
+
+/// Options controlling binary encoding behavior.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    /// When `true`, arrays and maps are encoded using negative block counts followed by
+    /// the serialized block byte size (enabling O(1) block skipping per the Avro spec).
+    pub use_block_sizes: bool = false
+    /// Maximum allowed nesting depth while encoding.
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+}
+
+/// Returns the default [[EncodeOptions]].
+pub fn EncodeOptions.default() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+/// Encodes `value` according to `schema` using Avro binary encoding.
+pub fn encode(schema: Schema, value: Value) -> Vec<u8> fails { Error } {
+    encode_with(schema, value, EncodeOptions.default())?
+}
+
+/// Encodes `value` according to `schema` with custom [[EncodeOptions]].
+pub fn encode_with(schema: Schema, value: Value, options: EncodeOptions) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_into_with(schema, value, options, mut out)?
+    out.into_vec()
+}
+
+/// Appends the Avro binary encoding of `value` under `schema` onto `out`.
+pub fn encode_into(schema: Schema, value: Value, mut out: std.bytes.Bytes) -> () fails { Error } {
+    encode_into_with(schema, value, EncodeOptions.default(), mut out)?
+}
+
+/// Appends the Avro binary encoding of `value` under `schema` onto `out` using `options`.
+pub fn encode_into_with(schema: Schema, value: Value, options: EncodeOptions, mut out: std.bytes.Bytes) -> () fails { Error } {
+    let base = out.len()
+    errdefer out.truncate(base)
+    encode_node(schema, schema.root, value, options, 0, mut out)?
+}
+
+/// Encodes `value` using Apache Avro Single-Object Encoding: 2-byte magic `0xC3 0x01`,
+/// 8-byte little-endian CRC-64-AVRO fingerprint of `schema`, followed by the binary datum.
+pub fn single_object_encode(schema: Schema, value: Value) -> Vec<u8> fails { Error } {
+    let hdr = single_object_header(schema)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(hdr)
+    encode_into(schema, value, mut out)?
+    out.into_vec()
+}
+
+/// Decodes one complete Avro binary datum from `data` according to `schema` using
+/// [[Limits.default]], rejecting any trailing unread bytes.
+pub fn decode(schema: Schema, data: [u8]) -> Value fails { Error } {
+    decode_with(schema, data, Limits.default())?
+}
+
+/// Decodes one complete Avro binary datum from `data` according to `schema` enforcing
+/// `limits`, rejecting any trailing unread bytes.
+pub fn decode_with(schema: Schema, data: [u8], limits: Limits) -> Value fails { Error } {
+    let pos: u64 = 0
+    let val = decode_prefix(schema, data, mut pos, limits)?
+    if pos != data.len() {
+        fail Error.at(.TrailingBytes, "trailing bytes after decoded datum", pos)
+    }
+    val
+}
+
+/// Decodes one Avro binary datum starting at `data[pos]`, advancing `pos` past the datum.
+pub fn decode_prefix(schema: Schema, data: [u8], mut pos: u64, limits: Limits) -> Value fails { Error } {
+    decode_node(schema, schema.root, data, mut pos, limits, 0)?
+}
+
+/// Skips one Avro binary datum starting at `data[pos]` without allocating a [[Value]],
+/// validating framing and enforcing `limits`.
+pub fn skip_datum(schema: Schema, data: [u8], mut pos: u64, limits: Limits) -> () fails { Error } {
+    skip_node(schema, schema.root, data, mut pos, limits, 0)?
+}
+
+priv fn encode_node(
+    schema: Schema,
+    node: SchemaNode,
+    value: Value,
+    options: EncodeOptions,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> () fails { Error } {
+    if depth > options.max_depth {
+        fail Error.new(.DepthExceeded, "encoding depth exceeds limit")
+    }
+    match node {
+        .Logical { inner, .. } => {
+            encode_node(schema, inner.view(), value, options, depth + 1, mut out)?
+        },
+        .Ref(name) => {
+            let .Some(def) = schema.named.get_view(name) else {
+                fail Error.new(.UnknownType, "unknown referenced type '$name'")
+            }
+            encode_node(schema, def, value, options, depth + 1, mut out)?
+        },
+        .Null => {
+            if !(value is .Null) {
+                fail Error.new(.TypeMismatch, "expected Value.Null for null schema")
+            }
+        },
+        .Boolean => {
+            let .Boolean(b) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Boolean for boolean schema")
+            }
+            out.push_byte(if b { 1u8 } else { 0u8 })
+        },
+        .Int => {
+            let .Int(n) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Int for int schema")
+            }
+            encode_varint_i32(n, mut out)
+        },
+        .Long => {
+            let .Long(n) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Long for long schema")
+            }
+            encode_varint_i64(n, mut out)
+        },
+        .Float => {
+            let .Float(f) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Float for float schema")
+            }
+            encode_f32_le(f, mut out)
+        },
+        .Double => {
+            let .Double(d) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Double for double schema")
+            }
+            encode_f64_le(d, mut out)
+        },
+        .Bytes => {
+            let .Bytes(bs) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Bytes for bytes schema")
+            }
+            if bs.len() > std.i64.MAX.to_u64() {
+                fail Error.new(.LimitExceeded, "bytes length exceeds i64.MAX")
+            }
+            encode_varint_i64(bs.len().to_i64(), mut out)
+            out.push_bytes(bs)
+        },
+        .String => {
+            let .String(s) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.String for string schema")
+            }
+            if s.len() > std.i64.MAX.to_u64() {
+                fail Error.new(.LimitExceeded, "string length exceeds i64.MAX")
+            }
+            encode_varint_i64(s.len().to_i64(), mut out)
+            out.push_str(s)
+        },
+        .Fixed(f) => {
+            let .Fixed(bs) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Fixed for fixed '${f.name}'")
+            }
+            if bs.len() != f.size {
+                fail Error.new(.FixedSizeMismatch, "fixed '${f.name}' expects ${f.size} bytes, got ${bs.len()}")
+            }
+            out.push_bytes(bs)
+        },
+        .Enum(e) => {
+            let .Enum { index, symbol } = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Enum for enum '${e.name}'")
+            }
+            let idx = index.to_u64()
+            if idx >= e.symbols.len() {
+                fail Error.new(.InvalidEnumIndex, "enum index $idx out of bounds for '${e.name}'")
+            }
+            if symbol.len() > 0 && e.symbols[idx] != symbol {
+                fail Error.new(.TypeMismatch, "enum symbol '$symbol' does not match '${e.symbols[idx]}' at index $idx")
+            }
+            encode_varint_i32(index.to_i32(), mut out)
+        },
+        .Record(r) => {
+            let .Record(fields) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Record for record '${r.name}'")
+            }
+            for i in 0..r.fields.len() {
+                let sf = r.fields[i]
+                // Fast path: value fields match schema order.
+                if i < fields.len() && fields[i].name == sf.name {
+                    encode_node(schema, sf.schema, fields[i].value, options, depth + 1, mut out)?
+                } else {
+                    let found: u64 = fields.len()
+                    for j in 0..fields.len() {
+                        if fields[j].name == sf.name {
+                            found = j
+                            break
+                        }
+                    }
+                    if found < fields.len() {
+                        encode_node(schema, sf.schema, fields[found].value, options, depth + 1, mut out)?
+                    } else if sf.default is .Some(def_val) {
+                        encode_node(schema, sf.schema, def_val, options, depth + 1, mut out)?
+                    } else {
+                        fail Error.new(.TypeMismatch, "missing required field '${sf.name}' in record '${r.name}'")
+                    }
+                }
+            }
+        },
+        .Array(items_schema) => {
+            let .Array(items) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Array for array schema")
+            }
+            if items.len() > 0 {
+                if items.len() > std.i64.MAX.to_u64() {
+                    fail Error.new(.LimitExceeded, "array length exceeds i64.MAX")
+                }
+                if options.use_block_sizes {
+                    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for i in 0..items.len() {
+                        encode_node(schema, items_schema.view(), items[i], options, depth + 1, mut block)?
+                    }
+                    encode_varint_i64(-(items.len().to_i64()), mut out)
+                    encode_varint_i64(block.len().to_i64(), mut out)
+                    out.push_bytes(block)
+                } else {
+                    encode_varint_i64(items.len().to_i64(), mut out)
+                    for i in 0..items.len() {
+                        encode_node(schema, items_schema.view(), items[i], options, depth + 1, mut out)?
+                    }
+                }
+            }
+            out.push_byte(0u8)
+        },
+        .Map(val_schema) => {
+            let .Map(entries) = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Map for map schema")
+            }
+            if entries.len() > 0 {
+                if entries.len() > std.i64.MAX.to_u64() {
+                    fail Error.new(.LimitExceeded, "map length exceeds i64.MAX")
+                }
+                if options.use_block_sizes {
+                    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for i in 0..entries.len() {
+                        let k = entries[i].key
+                        encode_varint_i64(k.len().to_i64(), mut block)
+                        block.push_str(k)
+                        encode_node(schema, val_schema.view(), entries[i].value, options, depth + 1, mut block)?
+                    }
+                    encode_varint_i64(-(entries.len().to_i64()), mut out)
+                    encode_varint_i64(block.len().to_i64(), mut out)
+                    out.push_bytes(block)
+                } else {
+                    encode_varint_i64(entries.len().to_i64(), mut out)
+                    for i in 0..entries.len() {
+                        let k = entries[i].key
+                        encode_varint_i64(k.len().to_i64(), mut out)
+                        out.push_str(k)
+                        encode_node(schema, val_schema.view(), entries[i].value, options, depth + 1, mut out)?
+                    }
+                }
+            }
+            out.push_byte(0u8)
+        },
+        .Union(branches) => {
+            let .Union { index, value: inner_val } = value else {
+                fail Error.new(.TypeMismatch, "expected Value.Union for union schema")
+            }
+            let idx = index.to_u64()
+            if idx >= branches.len() {
+                fail Error.new(.InvalidUnionIndex, "union index $idx out of bounds (${branches.len()} branches)")
+            }
+            encode_varint_i64(idx.to_i64(), mut out)
+            encode_node(schema, branches[idx], inner_val.view(), options, depth + 1, mut out)?
+        },
+    }
+}
+
+priv fn decode_raw_bytes(data: [u8], mut pos: u64, limits: Limits) -> Vec<u8> fails { Error } {
+    let start = pos
+    let len_i = decode_varint_i64(data, mut pos)?
+    if len_i < 0 {
+        fail Error.at(.NegativeLength, "negative bytes length", start)
+    }
+    let n = len_i.to_u64()
+    if n > limits.max_bytes {
+        fail Error.at(.LimitExceeded, "bytes length $n exceeds limit ${limits.max_bytes}", start)
+    }
+    if n > data.len() - pos {
+        fail Error.at(.UnexpectedEof, "unexpected EOF reading $n bytes", pos)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(data[pos..pos + n])
+    pos += n
+    out.into_vec()
+}
+
+priv fn decode_utf8_string(data: [u8], mut pos: u64, limits: Limits) -> str fails { Error } {
+    let start = pos
+    let len_i = decode_varint_i64(data, mut pos)?
+    if len_i < 0 {
+        fail Error.at(.NegativeLength, "negative string length", start)
+    }
+    let n = len_i.to_u64()
+    if n > limits.max_bytes {
+        fail Error.at(.LimitExceeded, "string length $n exceeds limit ${limits.max_bytes}", start)
+    }
+    if n > data.len() - pos {
+        fail Error.at(.UnexpectedEof, "unexpected EOF reading string of length $n", pos)
+    }
+    let slice = data[pos..pos + n]
+    let s = try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { at } => fail Error.at(.InvalidUtf8, "invalid UTF-8 in Avro string", pos + at)
+    }
+    pos += n
+    s
+}
+
+/// Reads the header of an Avro array/map block: returns `(count, Option<block_end_offset>)`.
+/// A `count` of `0` signals the end of the array/map.
+priv fn decode_block_header(
+    data: [u8],
+    mut pos: u64,
+    total_so_far: u64,
+    limits: Limits,
+) -> (u64, Option<u64>) fails { Error } {
+    let start = pos
+    let raw_count = decode_varint_i64(data, mut pos)?
+    if raw_count == 0 {
+        return (0, .None)
+    }
+    if raw_count == std.i64.MIN {
+        fail Error.at(.InvalidLength, "block count i64.MIN cannot be negated", start)
+    }
+    if raw_count < 0 {
+        let count = (-raw_count).to_u64()
+        if count > limits.max_items || total_so_far > limits.max_items - count {
+            fail Error.at(.LimitExceeded, "block item count exceeds max_items limit", start)
+        }
+        let size_pos = pos
+        let byte_size_i = decode_varint_i64(data, mut pos)?
+        if byte_size_i < 0 {
+            fail Error.at(.NegativeLength, "negative block byte size", size_pos)
+        }
+        let byte_size = byte_size_i.to_u64()
+        if byte_size > limits.max_bytes {
+            fail Error.at(.LimitExceeded, "block byte size exceeds max_bytes limit", size_pos)
+        }
+        if byte_size > data.len() - pos {
+            fail Error.at(.UnexpectedEof, "block byte size $byte_size exceeds remaining input", pos)
+        }
+        (count, .Some(pos + byte_size))
+    } else {
+        let count = raw_count.to_u64()
+        if count > limits.max_items || total_so_far > limits.max_items - count {
+            fail Error.at(.LimitExceeded, "block item count exceeds max_items limit", start)
+        }
+        (count, .None)
+    }
+}
+
+priv fn decode_node(
+    schema: Schema,
+    node: SchemaNode,
+    data: [u8],
+    mut pos: u64,
+    limits: Limits,
+    depth: u64,
+) -> Value fails { Error } {
+    if depth > limits.max_depth {
+        fail Error.at(.DepthExceeded, "decoding depth exceeds limit", pos)
+    }
+    match node {
+        .Logical { inner, .. } => decode_node(schema, inner.view(), data, mut pos, limits, depth + 1)?,
+        .Ref(name) => {
+            let .Some(def) = schema.named.get_view(name) else {
+                fail Error.at(.UnknownType, "unknown referenced type '$name'", pos)
+            }
+            decode_node(schema, def, data, mut pos, limits, depth + 1)?
+        },
+        .Null => .Null,
+        .Boolean => {
+            if pos >= data.len() {
+                fail Error.at(.UnexpectedEof, "unexpected EOF reading boolean", pos)
+            }
+            let b = data[pos]
+            pos += 1
+            if b == 0u8 {
+                .Boolean(false)
+            } else if b == 1u8 {
+                .Boolean(true)
+            } else {
+                fail Error.at(.InvalidBool, "invalid boolean byte $b", pos - 1)
+            }
+        },
+        .Int => .Int(decode_varint_i32(data, mut pos)?),
+        .Long => .Long(decode_varint_i64(data, mut pos)?),
+        .Float => .Float(decode_f32_le(data, mut pos)?),
+        .Double => .Double(decode_f64_le(data, mut pos)?),
+        .Bytes => .Bytes(decode_raw_bytes(data, mut pos, limits)?),
+        .String => .String(decode_utf8_string(data, mut pos, limits)?),
+        .Fixed(f) => {
+            if f.size > limits.max_bytes {
+                fail Error.at(.LimitExceeded, "fixed '${f.name}' size exceeds limit", pos)
+            }
+            if f.size > data.len() - pos {
+                fail Error.at(.UnexpectedEof, "unexpected EOF reading fixed '${f.name}'", pos)
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.size)
+            out.push_bytes(data[pos..pos + f.size])
+            pos += f.size
+            .Fixed(out.into_vec())
+        },
+        .Enum(e) => {
+            let start = pos
+            let idx_i = decode_varint_i32(data, mut pos)?
+            if idx_i < 0 || idx_i.to_u64() >= e.symbols.len() {
+                fail Error.at(.InvalidEnumIndex, "enum index $idx_i out of bounds for '${e.name}'", start)
+            }
+            let idx = idx_i.to_u64()
+            .Enum { index: idx.to_u32(), symbol: e.symbols[idx].clone() }
+        },
+        .Record(r) => {
+            let fields: Vec<RecordField> = Vec.with_capacity(r.fields.len())
+            for i in 0..r.fields.len() {
+                let sf = r.fields[i]
+                let v = decode_node(schema, sf.schema, data, mut pos, limits, depth + 1)?
+                fields.push(RecordField { name: sf.name.clone(), value: move v })
+            }
+            .Record(fields)
+        },
+        .Array(items_schema) => {
+            let items: Vec<Value> = []
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, items.len(), limits)?
+                if count == 0 { break }
+                match block_end {
+                    .Some(end_off) => {
+                        let sub = data[0..end_off]
+                        for _ in 0..count {
+                            let item = decode_node(schema, items_schema.view(), sub, mut pos, limits, depth + 1)?
+                            items.push(move item)
+                        }
+                        if pos != end_off {
+                            fail Error.at(.InvalidLength, "array block byte size mismatch", pos)
+                        }
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            let item = decode_node(schema, items_schema.view(), data, mut pos, limits, depth + 1)?
+                            items.push(move item)
+                        }
+                    },
+                }
+            }
+            .Array(items)
+        },
+        .Map(val_schema) => {
+            let entries: Vec<MapEntry> = []
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, entries.len(), limits)?
+                if count == 0 { break }
+                match block_end {
+                    .Some(end_off) => {
+                        let sub = data[0..end_off]
+                        for _ in 0..count {
+                            let k = decode_utf8_string(sub, mut pos, limits)?
+                            let v = decode_node(schema, val_schema.view(), sub, mut pos, limits, depth + 1)?
+                            entries.push(MapEntry { key: move k, value: move v })
+                        }
+                        if pos != end_off {
+                            fail Error.at(.InvalidLength, "map block byte size mismatch", pos)
+                        }
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            let k = decode_utf8_string(data, mut pos, limits)?
+                            let v = decode_node(schema, val_schema.view(), data, mut pos, limits, depth + 1)?
+                            entries.push(MapEntry { key: move k, value: move v })
+                        }
+                    },
+                }
+            }
+            .Map(entries)
+        },
+        .Union(branches) => {
+            let start = pos
+            let idx_i = decode_varint_i64(data, mut pos)?
+            if idx_i < 0 || idx_i.to_u64() >= branches.len() {
+                fail Error.at(.InvalidUnionIndex, "union index $idx_i out of bounds", start)
+            }
+            let idx = idx_i.to_u64()
+            let inner_val = decode_node(schema, branches[idx], data, mut pos, limits, depth + 1)?
+            .Union { index: idx.to_u32(), value: Box.new(move inner_val) }
+        },
+    }
+}
+
+priv fn skip_node(
+    schema: Schema,
+    node: SchemaNode,
+    data: [u8],
+    mut pos: u64,
+    limits: Limits,
+    depth: u64,
+) -> () fails { Error } {
+    if depth > limits.max_depth {
+        fail Error.at(.DepthExceeded, "skipping depth exceeds limit", pos)
+    }
+    match node {
+        .Logical { inner, .. } => skip_node(schema, inner.view(), data, mut pos, limits, depth + 1)?,
+        .Ref(name) => {
+            let .Some(def) = schema.named.get_view(name) else {
+                fail Error.at(.UnknownType, "unknown referenced type '$name'", pos)
+            }
+            skip_node(schema, def, data, mut pos, limits, depth + 1)?
+        },
+        .Null => {},
+        .Boolean => {
+            if pos >= data.len() {
+                fail Error.at(.UnexpectedEof, "unexpected EOF skipping boolean", pos)
+            }
+            let b = data[pos]
+            if b != 0u8 && b != 1u8 {
+                fail Error.at(.InvalidBool, "invalid boolean byte $b", pos)
+            }
+            pos += 1
+        },
+        .Int => {
+            let _ = decode_varint_i32(data, mut pos)?
+        },
+        .Long => {
+            let _ = decode_varint_i64(data, mut pos)?
+        },
+        .Float => {
+            if data.len() - pos < 4 {
+                fail Error.at(.UnexpectedEof, "unexpected EOF skipping float", pos)
+            }
+            pos += 4
+        },
+        .Double => {
+            if data.len() - pos < 8 {
+                fail Error.at(.UnexpectedEof, "unexpected EOF skipping double", pos)
+            }
+            pos += 8
+        },
+        .Bytes => {
+            let start = pos
+            let len_i = decode_varint_i64(data, mut pos)?
+            if len_i < 0 { fail Error.at(.NegativeLength, "negative bytes length", start) }
+            let n = len_i.to_u64()
+            if n > limits.max_bytes { fail Error.at(.LimitExceeded, "bytes length exceeds limit", start) }
+            if n > data.len() - pos { fail Error.at(.UnexpectedEof, "unexpected EOF skipping bytes", pos) }
+            pos += n
+        },
+        .String => {
+            let start = pos
+            let len_i = decode_varint_i64(data, mut pos)?
+            if len_i < 0 { fail Error.at(.NegativeLength, "negative string length", start) }
+            let n = len_i.to_u64()
+            if n > limits.max_bytes { fail Error.at(.LimitExceeded, "string length exceeds limit", start) }
+            if n > data.len() - pos { fail Error.at(.UnexpectedEof, "unexpected EOF skipping string", pos) }
+            try { std.bytes.validate_utf8(data[pos..pos + n])? } catch {
+                std.Malformed { at } => fail Error.at(.InvalidUtf8, "invalid UTF-8 in skipped string", pos + at)
+            }
+            pos += n
+        },
+        .Fixed(f) => {
+            if f.size > data.len() - pos {
+                fail Error.at(.UnexpectedEof, "unexpected EOF skipping fixed '${f.name}'", pos)
+            }
+            pos += f.size
+        },
+        .Enum(e) => {
+            let start = pos
+            let idx_i = decode_varint_i32(data, mut pos)?
+            if idx_i < 0 || idx_i.to_u64() >= e.symbols.len() {
+                fail Error.at(.InvalidEnumIndex, "enum index $idx_i out of bounds", start)
+            }
+        },
+        .Record(r) => {
+            for i in 0..r.fields.len() {
+                skip_node(schema, r.fields[i].schema, data, mut pos, limits, depth + 1)?
+            }
+        },
+        .Array(items_schema) => {
+            let total: u64 = 0
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, total, limits)?
+                if count == 0 { break }
+                total += count
+                match block_end {
+                    .Some(end_off) => {
+                        // O(1) skip using negative block count's byte size.
+                        pos = end_off
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            skip_node(schema, items_schema.view(), data, mut pos, limits, depth + 1)?
+                        }
+                    },
+                }
+            }
+        },
+        .Map(val_schema) => {
+            let total: u64 = 0
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, total, limits)?
+                if count == 0 { break }
+                total += count
+                match block_end {
+                    .Some(end_off) => {
+                        pos = end_off
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            skip_node(schema, .String, data, mut pos, limits, depth + 1)?
+                            skip_node(schema, val_schema.view(), data, mut pos, limits, depth + 1)?
+                        }
+                    },
+                }
+            }
+        },
+        .Union(branches) => {
+            let start = pos
+            let idx_i = decode_varint_i64(data, mut pos)?
+            if idx_i < 0 || idx_i.to_u64() >= branches.len() {
+                fail Error.at(.InvalidUnionIndex, "union index $idx_i out of bounds", start)
+            }
+            skip_node(schema, branches[idx_i.to_u64()], data, mut pos, limits, depth + 1)?
+        },
+    }
+}

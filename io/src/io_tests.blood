@@ -1,0 +1,62 @@
+/// Tests for `avro.io` filesystem Object Container File helpers using both `MemFs` and `TempDir`.
+namespace avro.io
+
+test "write_file and read_file round-trip under MemFs" {
+    provide { std.sys.MemFs } {
+        let schema = avro.parse_schema(r#"{
+            "type": "record",
+            "name": "Entry",
+            "fields": [
+                {"name": "k", "type": "string"},
+                {"name": "v", "type": "int"}
+            ]
+        }"#)?
+        let vals: Vec<avro.Value> = [
+            .Record([avro.RecordField.new("k", .String("one")), avro.RecordField.new("v", .Int(1))]),
+            .Record([avro.RecordField.new("k", .String("two")), avro.RecordField.new("v", .Int(2))]),
+        ]
+        write_file("entries.avro", schema, vals, avro.ContainerOptions { codec: .Deflate, block_size: 1 })?
+        let got = read_file("entries.avro")?
+        assert got.header.codec == .Deflate
+        assert got.values.len() == 2
+        assert got.values[0] == vals[0]
+        assert got.values[1] == vals[1]
+
+        // Read back with an evolved reader schema (v promoted int -> long, added note with default)
+        let reader = avro.parse_schema(r#"{
+            "type": "record",
+            "name": "Entry",
+            "fields": [
+                {"name": "k", "type": "string"},
+                {"name": "v", "type": "long"},
+                {"name": "note", "type": "string", "default": "ok"}
+            ]
+        }"#)?
+        let evolved = read_file_resolved("entries.avro", reader)?
+        assert evolved.values.len() == 2
+        assert evolved.values[1] == avro.Value.Record([
+            avro.RecordField.new("k", .String("two")),
+            avro.RecordField.new("v", .Long(2)),
+            avro.RecordField.new("note", .String("ok")),
+        ])
+    }
+}
+
+test "write_file and read_file round-trip on real filesystem via TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-avro-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("data.avro")?
+
+        let schema = avro.parse_schema("\"long\"")?
+        let vals: Vec<avro.Value> = [.Long(100), .Long(-200), .Long(300)]
+        write_file(path, schema, vals, avro.ContainerOptions { codec: .Snappy, block_size: 2 })?
+
+        let got = read_file(path)?
+        assert got.header.codec == .Snappy
+        assert got.values.len() == 3
+        assert got.values[0] == .Long(100)
+        assert got.values[1] == .Long(-200)
+        assert got.values[2] == .Long(300)
+    }
+}

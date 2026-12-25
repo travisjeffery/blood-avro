@@ -1,0 +1,228 @@
+/// Unit and edge-case tests for Avro JSON schema parsing, namespaces, logical types,
+/// Parsing Canonical Form (PCF), CRC-64-AVRO Rabin fingerprints, and single-object framing.
+namespace avro
+
+priv fn expect_schema_err(json: str, want: ErrorKind) needs { std.test.Asserts } {
+    let res = try parse_schema(json)
+    match res {
+        .Ok(_) => std.test.fail_msg("expected schema error ${std.text.show(want)} for: $json"),
+        .Err(e) => assert e.kind == want,
+    }
+}
+
+test "parse all primitive schemas bare and object forms" {
+    assert parse_schema("\"null\"")?.root == .Null
+    assert parse_schema("\"boolean\"")?.root == .Boolean
+    assert parse_schema("\"int\"")?.root == .Int
+    assert parse_schema("\"long\"")?.root == .Long
+    assert parse_schema("\"float\"")?.root == .Float
+    assert parse_schema("\"double\"")?.root == .Double
+    assert parse_schema("\"bytes\"")?.root == .Bytes
+    assert parse_schema("\"string\"")?.root == .String
+
+    assert parse_schema(r#"{"type": "null"}"#)?.root == .Null
+    assert parse_schema(r#"{"type": "boolean"}"#)?.root == .Boolean
+    assert parse_schema(r#"{"type": "int"}"#)?.root == .Int
+    assert parse_schema(r#"{"type": "long"}"#)?.root == .Long
+    assert parse_schema(r#"{"type": "float"}"#)?.root == .Float
+    assert parse_schema(r#"{"type": "double"}"#)?.root == .Double
+    assert parse_schema(r#"{"type": "bytes"}"#)?.root == .Bytes
+    assert parse_schema(r#"{"type": "string"}"#)?.root == .String
+}
+
+test "parse complex record with namespaces, aliases, defaults, and nested named refs" {
+    let s = parse_schema(r#"{
+        "type": "record",
+        "name": "Envelope",
+        "namespace": "com.example",
+        "doc": "Top-level envelope",
+        "aliases": ["OldEnvelope", "legacy.EnvelopeV1"],
+        "fields": [
+            {
+                "name": "kind",
+                "type": {
+                    "type": "enum",
+                    "name": "Kind",
+                    "symbols": ["CREATE", "UPDATE", "DELETE"],
+                    "default": "CREATE"
+                },
+                "default": "UPDATE"
+            },
+            {
+                "name": "fallback_kind",
+                "type": "Kind"
+            },
+            {
+                "name": "hash",
+                "type": {
+                    "type": "fixed",
+                    "name": "Sha256",
+                    "namespace": "",
+                    "size": 32
+                }
+            },
+            {
+                "name": "alt_hash",
+                "type": "Sha256"
+            },
+            {
+                "name": "tags",
+                "type": {"type": "array", "items": "string"},
+                "default": ["a", "b"],
+                "order": "descending"
+            },
+            {
+                "name": "attrs",
+                "type": {"type": "map", "values": "int"},
+                "default": {"k": 7},
+                "order": "ignore"
+            },
+            {
+                "name": "raw",
+                "type": "bytes",
+                "default": "\u0000\u00ffA"
+            },
+            {
+                "name": "opt_note",
+                "type": ["null", "string"],
+                "default": null,
+                "aliases": ["note"]
+            }
+        ]
+    }"#)?
+
+    let .Record(rec) = s.root else { std.test.fail_msg("expected record"); return }
+    assert rec.name == "com.example.Envelope"
+    assert rec.aliases.len() == 2
+    assert rec.aliases[0] == "com.example.OldEnvelope"
+    assert rec.aliases[1] == "legacy.EnvelopeV1"
+    assert rec.fields.len() == 8
+    // Enum inherited enclosing namespace com.example
+    assert s.named.contains("com.example.Kind")
+    assert rec.fields[1].schema == .Ref("com.example.Kind")
+    // Explicit empty namespace "" overrides enclosing namespace
+    assert s.named.contains("Sha256")
+    assert rec.fields[3].schema == .Ref("Sha256")
+    assert rec.fields[4].order == .Descending
+    assert rec.fields[5].order == .Ignore
+    // ISO-8859-1 bytes default: 0x00, 0xff, 'A' (0x41)
+    assert rec.fields[6].default == .Some(.Bytes([0x00u8, 0xffu8, 0x41u8]))
+    assert rec.fields[7].default == .Some(Value.union_branch(0, .Null))
+    assert rec.fields[7].aliases.len() == 1 && rec.fields[7].aliases[0] == "note"
+}
+
+test "parse self-recursive linked list record schema" {
+    let s = parse_schema(r#"{
+        "type": "record",
+        "name": "LongList",
+        "namespace": "org.apache.avro",
+        "fields": [
+            {"name": "value", "type": "long"},
+            {"name": "next", "type": ["null", "LongList"], "default": null}
+        ]
+    }"#)?
+    let .Record(rec) = s.root else { std.test.fail_msg("expected record"); return }
+    assert rec.name == "org.apache.avro.LongList"
+    let .Union(branches) = rec.fields[1].schema else { std.test.fail_msg("expected union"); return }
+    assert branches.len() == 2
+    assert branches[0] == .Null
+    assert branches[1] == .Ref("org.apache.avro.LongList")
+    // PCF emits full definition once, then quotes the fullname on self-reference
+    let pcf = canonical_form(s)?
+    assert pcf == r#"{"name":"org.apache.avro.LongList","type":"record","fields":[{"name":"value","type":"long"},{"name":"next","type":["null","org.apache.avro.LongList"]}]}"#
+}
+
+test "parse all standard logical types and spec fallback on invalid logical types" {
+    let dec_bytes = parse_schema(r#"{"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}"#)?
+    assert dec_bytes.root.logical_type() == .Some(.Decimal { precision: 10, scale: 2 })
+
+    let dec_default_scale = parse_schema(r#"{"type": "bytes", "logicalType": "decimal", "precision": 4}"#)?
+    assert dec_default_scale.root.logical_type() == .Some(.Decimal { precision: 4, scale: 0 })
+
+    let dec_fixed = parse_schema(r#"{"type": "fixed", "name": "Money", "size": 8, "logicalType": "decimal", "precision": 18, "scale": 4}"#)?
+    assert dec_fixed.root.logical_type() == .Some(.Decimal { precision: 18, scale: 4 })
+
+    assert parse_schema(r#"{"type": "string", "logicalType": "uuid"}"#)?.root.logical_type() == .Some(.Uuid)
+    assert parse_schema(r#"{"type": "int", "logicalType": "date"}"#)?.root.logical_type() == .Some(.Date)
+    assert parse_schema(r#"{"type": "int", "logicalType": "time-millis"}"#)?.root.logical_type() == .Some(.TimeMillis)
+    assert parse_schema(r#"{"type": "long", "logicalType": "time-micros"}"#)?.root.logical_type() == .Some(.TimeMicros)
+    assert parse_schema(r#"{"type": "long", "logicalType": "timestamp-millis"}"#)?.root.logical_type() == .Some(.TimestampMillis)
+    assert parse_schema(r#"{"type": "long", "logicalType": "timestamp-micros"}"#)?.root.logical_type() == .Some(.TimestampMicros)
+    assert parse_schema(r#"{"type": "long", "logicalType": "local-timestamp-millis"}"#)?.root.logical_type() == .Some(.LocalTimestampMillis)
+    assert parse_schema(r#"{"type": "long", "logicalType": "local-timestamp-micros"}"#)?.root.logical_type() == .Some(.LocalTimestampMicros)
+    assert parse_schema(r#"{"type": "fixed", "name": "Dur", "size": 12, "logicalType": "duration"}"#)?.root.logical_type() == .Some(.Duration)
+
+    // Per Avro spec: invalid or unknown logical types fall back to underlying Avro type
+    let bad_scale = parse_schema(r#"{"type": "bytes", "logicalType": "decimal", "precision": 2, "scale": 5}"#)?
+    assert bad_scale.root == .Bytes
+    let bad_fixed_prec = parse_schema(r#"{"type": "fixed", "name": "Tiny", "size": 1, "logicalType": "decimal", "precision": 5}"#)?
+    assert bad_fixed_prec.root.logical_type() is .None
+    let bad_dur = parse_schema(r#"{"type": "fixed", "name": "NotDur", "size": 8, "logicalType": "duration"}"#)?
+    assert bad_dur.root.logical_type() is .None
+    let wrong_base = parse_schema(r#"{"type": "string", "logicalType": "date"}"#)?
+    assert wrong_base.root == .String
+    let unknown_lt = parse_schema(r#"{"type": "long", "logicalType": "custom-foo"}"#)?
+    assert unknown_lt.root == .Long
+}
+
+test "parsing canonical form strips metadata and orders attributes per Avro spec" {
+    let s1 = parse_schema(r#"{
+        "doc": "ignored doc",
+        "fields": [
+            {"doc": "fdoc", "default": 42, "order": "descending", "type": {"type": "int", "logicalType": "date"}, "name": "d"},
+            {"type": {"type": "string", "logicalType": "uuid"}, "name": "id"}
+        ],
+        "namespace": "a.b",
+        "type": "record",
+        "name": "Item",
+        "aliases": ["OldItem"]
+    }"#)?
+    let pcf1 = canonical_form(s1)?
+    assert pcf1 == r#"{"name":"a.b.Item","type":"record","fields":[{"name":"d","type":"int"},{"name":"id","type":"string"}]}"#
+
+    // Semantically equivalent schema with different formatting produces identical PCF and fingerprint
+    let s2 = parse_schema(r#"{"type":"record","name":"a.b.Item","fields":[{"name":"d","type":"int"},{"name":"id","type":"string"}]}"#)?
+    assert canonical_form(s2)? == pcf1
+    assert rabin_fingerprint(s1)? == rabin_fingerprint(s2)?
+}
+
+test "CRC-64-AVRO Rabin fingerprint matches official Avro spec vectors" {
+    assert rabin_fingerprint_bytes(b"") == 0xc15d_213a_a4d7_a795u64
+    assert rabin_fingerprint(parse_schema("\"null\"")?)? == 0x63dd_24e7_cc25_8f8au64
+    assert rabin_fingerprint(parse_schema("\"boolean\"")?)? == 0x9f42_fc78_a4d4_f764u64
+    assert rabin_fingerprint(parse_schema("\"int\"")?)? == 0x7275_d51a_3f39_5c8fu64
+    assert rabin_fingerprint(parse_schema("\"long\"")?)? == 0xd054_e144_93f4_1db7u64
+    assert rabin_fingerprint(parse_schema("\"float\"")?)? == 0x4d7c_02cb_3ea8_d790u64
+    assert rabin_fingerprint(parse_schema("\"double\"")?)? == 0x8e75_35c0_32ab_957eu64
+    assert rabin_fingerprint(parse_schema("\"bytes\"")?)? == 0x4fc0_16da_c320_1965u64
+    assert rabin_fingerprint(parse_schema("\"string\"")?)? == 0x8f01_4872_6345_03c7u64
+
+    let foo = parse_schema(r#"{"type":"record","name":"Foo","fields":[{"name":"a","type":"int"}]}"#)?
+    assert rabin_fingerprint(foo)? == 0xa117_90b7_0c47_cc60u64
+
+    // Single-object framing header round-trip
+    let hdr = single_object_header(foo)?
+    assert hdr[0] == 0xc3u8 && hdr[1] == 0x01u8
+    assert parse_single_object_header(hdr)? == 0xa117_90b7_0c47_cc60u64
+}
+
+test "schema validation rejects malformed schemas with typed errors" {
+    expect_schema_err("{not json", .InvalidJson)
+    expect_schema_err("123", .InvalidSchema)
+    expect_schema_err("\"NoSuchType\"", .UnknownType)
+    expect_schema_err("[]", .InvalidUnion)
+    expect_schema_err(r#"[["null", "int"], "string"]"#, .InvalidUnion)
+    expect_schema_err(r#"["int", "int"]"#, .InvalidUnion)
+    expect_schema_err(r#"[{"type":"array","items":"int"},{"type":"array","items":"string"}]"#, .InvalidUnion)
+    expect_schema_err(r#"{"type":"record","name":"1Bad","fields":[]}"#, .InvalidName)
+    expect_schema_err(r#"{"type":"record","name":"int","fields":[]}"#, .InvalidName)
+    expect_schema_err(r#"{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"a","type":"long"}]}"#, .DuplicateField)
+    expect_schema_err(r#"{"type":"enum","name":"E","symbols":["A","A"]}"#, .DuplicateSymbol)
+    expect_schema_err(r#"{"type":"enum","name":"E","symbols":["A"],"default":"MISSING"}"#, .InvalidDefault)
+    expect_schema_err(r#"{"type":"fixed","name":"F","size":-1}"#, .InvalidSchema)
+    expect_schema_err(r#"{"type":"record","name":"R","fields":[{"name":"a","type":"int","default":"not_an_int"}]}"#, .InvalidDefault)
+    // Union default must match the FIRST branch ("null"), not the second ("string")
+    expect_schema_err(r#"{"type":"record","name":"R","fields":[{"name":"u","type":["null","string"],"default":"oops"}]}"#, .InvalidDefault)
+    // Duplicate named type definition
+    expect_schema_err(r#"{"type":"record","name":"Outer","fields":[{"name":"a","type":{"type":"fixed","name":"Dup","size":4}},{"name":"b","type":{"type":"fixed","name":"Dup","size":4}}]}"#, .DuplicateType)
+}

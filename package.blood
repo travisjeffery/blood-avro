@@ -1,0 +1,16 @@
+/// `avro`: pure-Blood, zero-`unsafe` Apache Avro binary codec, JSON schema parser,
+/// Parsing Canonical Form and CRC-64-AVRO Rabin fingerprints, schema evolution /
+/// resolution, and in-memory Object Container Files (`null`, `deflate`, `snappy`).
+Package {
+    name: "avro"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "snappy", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

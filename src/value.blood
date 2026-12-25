@@ -1,0 +1,290 @@
+/// Dynamic Avro datum values (`Value`) and logical-type helpers.
+namespace avro
+
+/// One named field and its value inside [[Value.Record]].
+@derive(Eq, Show)
+pub struct RecordField {
+    pub name: str
+    pub value: Value
+}
+
+/// One key-value pair inside [[Value.Map]], preserving insertion/wire order.
+@derive(Eq, Show)
+pub struct MapEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// Decoded components of an Avro `duration` logical type (`fixed(12)` storing three
+/// little-endian unsigned 32-bit integers: months, days, and milliseconds).
+@derive(Copy, Eq, Show)
+pub struct Duration {
+    pub months: u32
+    pub days: u32
+    pub millis: u32
+}
+
+/// An owned Apache Avro datum value covering all primitive and complex Avro types.
+pub enum Value {
+    Null
+    Boolean(bool)
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    Bytes(Vec<u8>)
+    String(str)
+    Record(Vec<RecordField>)
+    Enum { index: u32, symbol: str }
+    Array(Vec<Value>)
+    Map(Vec<MapEntry>)
+    Union { index: u32, value: Box<Value> }
+    Fixed(Vec<u8>)
+}
+
+/// Structural equality on [[Value]]. Floats and doubles are compared bitwise via
+/// `.to_bits()` so `-0.0` vs `+0.0` and `NaN` bit patterns compare identically across
+/// binary round-trips.
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match a {
+            .Null => b is .Null,
+            .Boolean(av) => if b is .Boolean(bv) { av == bv } else { false },
+            .Int(av) => if b is .Int(bv) { av == bv } else { false },
+            .Long(av) => if b is .Long(bv) { av == bv } else { false },
+            .Float(av) => if b is .Float(bv) { av.to_bits() == bv.to_bits() } else { false },
+            .Double(av) => if b is .Double(bv) { av.to_bits() == bv.to_bits() } else { false },
+            .Bytes(av) => if b is .Bytes(bv) { std.bytes.eq(av.view_of(), bv.view_of()) } else { false },
+            .String(av) => if b is .String(bv) { av == bv } else { false },
+            .Record(af) => {
+                let .Record(bf) = b else { return false }
+                if af.len() != bf.len() { return false }
+                for i in 0..af.len() {
+                    if af[i].name != bf[i].name || !(af[i].value == bf[i].value) {
+                        return false
+                    }
+                }
+                true
+            },
+            .Enum { index: ai, symbol: as_ } => {
+                let .Enum { index: bi, symbol: bs } = b else { return false }
+                ai == bi && as_ == bs
+            },
+            .Array(ai) => {
+                let .Array(bi) = b else { return false }
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !(ai[i] == bi[i]) { return false }
+                }
+                true
+            },
+            .Map(ae) => {
+                let .Map(be) = b else { return false }
+                if ae.len() != be.len() { return false }
+                for i in 0..ae.len() {
+                    if ae[i].key != be[i].key || !(ae[i].value == be[i].value) {
+                        return false
+                    }
+                }
+                true
+            },
+            .Union { index: ai, value: av } => {
+                let .Union { index: bi, value: bv } = b else { return false }
+                ai == bi && (av.view() == bv.view())
+            },
+            .Fixed(av) => if b is .Fixed(bv) { std.bytes.eq(av.view_of(), bv.view_of()) } else { false },
+        }
+    }
+}
+
+/// Human-readable formatting for [[Value]].
+impl std.Show for Value {
+    fn show(v: Value, mut out: str) {
+        push_value_show(mut out, v, 0)
+    }
+}
+
+priv fn push_value_show(mut out: str, v: Value, depth: u64) {
+    if depth > 64 {
+        out.push("...")
+        return
+    }
+    match v {
+        .Null => out.push("null"),
+        .Boolean(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => {
+            out.push("Int(")
+            std.text.push_i64(mut out, n.to_i64())
+            out.push(")")
+        },
+        .Long(n) => {
+            out.push("Long(")
+            std.text.push_i64(mut out, n)
+            out.push(")")
+        },
+        .Float(f) => {
+            out.push("Float(")
+            out.push(std.text.show(f))
+            out.push(")")
+        },
+        .Double(d) => {
+            out.push("Double(")
+            out.push(std.text.show(d))
+            out.push(")")
+        },
+        .Bytes(bs) => {
+            out.push("Bytes(len=")
+            std.text.push_u64(mut out, bs.len())
+            out.push(")")
+        },
+        .String(s) => {
+            out.push(std.json.encode<str>(s))
+        },
+        .Record(fields) => {
+            out.push("Record{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(", ") }
+                out.push(fields[i].name)
+                out.push(": ")
+                push_value_show(mut out, fields[i].value, depth + 1)
+            }
+            out.push("}")
+        },
+        .Enum { index, symbol } => {
+            out.push("Enum(")
+            std.text.push_u64(mut out, index.to_u64())
+            out.push(":")
+            out.push(symbol)
+            out.push(")")
+        },
+        .Array(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                push_value_show(mut out, items[i], depth + 1)
+            }
+            out.push("]")
+        },
+        .Map(entries) => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(", ") }
+                out.push(std.json.encode<str>(entries[i].key))
+                out.push(": ")
+                push_value_show(mut out, entries[i].value, depth + 1)
+            }
+            out.push("}")
+        },
+        .Union { index, value } => {
+            out.push("Union(")
+            std.text.push_u64(mut out, index.to_u64())
+            out.push(", ")
+            push_value_show(mut out, value.view(), depth + 1)
+            out.push(")")
+        },
+        .Fixed(bs) => {
+            out.push("Fixed(len=")
+            std.text.push_u64(mut out, bs.len())
+            out.push(")")
+        },
+    }
+}
+
+/// Constructs a [[Value.Union]] wrapping `value` at zero-based branch `index`.
+pub fn Value.union_branch(index: u32, move value: Value) -> Value {
+    .Union { index, value: Box.new(move value) }
+}
+
+/// Constructs a [[RecordField]] pairing `name` with `value`.
+pub fn RecordField.new(name: str, move value: Value) -> RecordField {
+    RecordField { name: name.clone(), value }
+}
+
+/// Constructs a [[MapEntry]] pairing `key` with `value`.
+pub fn MapEntry.new(key: str, move value: Value) -> MapEntry {
+    MapEntry { key: key.clone(), value }
+}
+
+/// Borrows the value of field `name` inside a [[Value.Record]], or `.None` if `v` is not a
+/// record or does not contain `name`.
+pub fn Value.field_view(v: Value, name: str) -> Option<view Value> {
+    let .Record(fields) = v else { return .None }
+    for i in 0..fields.len() {
+        if fields[i].name == name {
+            return .Some(fields[i].value)
+        }
+    }
+    .None
+}
+
+/// Borrows the value stored under `key` inside a [[Value.Map]], or `.None` if `v` is not a
+/// map or does not contain `key`.
+pub fn Value.map_get_view(v: Value, key: str) -> Option<view Value> {
+    let .Map(entries) = v else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value)
+        }
+    }
+    .None
+}
+
+/// Encodes a [[Duration]] logical value as a 12-byte [[Value.Fixed]] payload.
+pub fn Value.from_duration(d: Duration) -> Value {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+    out.push_u32_le(d.months)
+    out.push_u32_le(d.days)
+    out.push_u32_le(d.millis)
+    .Fixed(out.into_vec())
+}
+
+/// Decodes a 12-byte [[Value.Fixed]] payload into a [[Duration]], or `.None` if `v` is not
+/// a 12-byte fixed value.
+pub fn Value.as_duration(v: Value) -> Option<Duration> {
+    let .Fixed(bs) = v else { return .None }
+    if bs.len() != 12 { return .None }
+    let r = std.bytes.Reader.new(bs)
+    let .Some(months) = r.u32_le() else { return .None }
+    let .Some(days) = r.u32_le() else { return .None }
+    let .Some(millis) = r.u32_le() else { return .None }
+    .Some(Duration { months, days, millis })
+}
+
+/// Returns the inner `bool` if `v` is [[Value.Boolean]].
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    if v is .Boolean(b) { .Some(b) } else { .None }
+}
+
+/// Returns the inner `i32` if `v` is [[Value.Int]].
+pub fn Value.as_i32(v: Value) -> Option<i32> {
+    if v is .Int(n) { .Some(n) } else { .None }
+}
+
+/// Returns the inner `i64` if `v` is [[Value.Long]].
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    if v is .Long(n) { .Some(n) } else { .None }
+}
+
+/// Returns the inner `f32` if `v` is [[Value.Float]].
+pub fn Value.as_f32(v: Value) -> Option<f32> {
+    if v is .Float(n) { .Some(n) } else { .None }
+}
+
+/// Returns the inner `f64` if `v` is [[Value.Double]].
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    if v is .Double(n) { .Some(n) } else { .None }
+}
+
+/// Borrows the inner `str` if `v` is [[Value.String]].
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    if v is .String(s) { .Some(s) } else { .None }
+}
+
+/// Borrows the inner byte buffer if `v` is [[Value.Bytes]] or [[Value.Fixed]].
+pub fn Value.as_bytes_view(v: Value) -> Option<view Vec<u8>> {
+    match v {
+        .Bytes(bs) => .Some(bs),
+        .Fixed(bs) => .Some(bs),
+        _ => .None,
+    }
+}

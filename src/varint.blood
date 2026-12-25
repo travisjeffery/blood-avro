@@ -1,0 +1,147 @@
+/// Zig-zag variable-length integer coding and IEEE 754 little-endian float/double helpers
+/// per the Apache Avro binary encoding specification.
+namespace avro
+
+/// Zig-zag encodes a signed 32-bit integer into an unsigned 32-bit integer:
+/// `0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 3`, `i32.MIN -> u32.MAX`.
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    ((n << 1i32) ^ (n >> 31i32)).to_u32()
+}
+
+/// Decodes a zig-zag encoded unsigned 32-bit integer back to `i32`.
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_u32(u: u32) -> i32 {
+    ((u >> 1u32).to_i32()) ^ -((u & 1u32).to_i32())
+}
+
+/// Zig-zag encodes a signed 64-bit integer into an unsigned 64-bit integer:
+/// `0 -> 0`, `-1 -> 1`, `1 -> 2`, `-2 -> 3`, `i64.MIN -> u64.MAX`.
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    ((n << 1i64) ^ (n >> 63i64)).to_u64()
+}
+
+/// Decodes a zig-zag encoded unsigned 64-bit integer back to `i64`.
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_u64(u: u64) -> i64 {
+    ((u >> 1u64).to_i64()) ^ -((u & 1u64).to_i64())
+}
+
+/// Encodes `n` as an Avro zig-zag varint (`int`, 1..=5 bytes) onto `out`.
+pub fn encode_varint_i32(n: i32, mut out: std.bytes.Bytes) {
+    let v: u32 = zigzag_encode_i32(n)
+    loop {
+        if (v & 0xffff_ff80u32) == 0u32 {
+            out.push_byte(v.to_u8())
+            break
+        }
+        out.push_byte(((v & 0x7fu32) | 0x80u32).to_u8())
+        v >>= 7u32
+    }
+}
+
+/// Encodes `n` as an Avro zig-zag varint (`long`, 1..=10 bytes) onto `out`.
+pub fn encode_varint_i64(n: i64, mut out: std.bytes.Bytes) {
+    let v: u64 = zigzag_encode_i64(n)
+    loop {
+        if (v & 0xffff_ffff_ffff_ff80u64) == 0u64 {
+            out.push_byte(v.to_u8())
+            break
+        }
+        out.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v >>= 7u64
+    }
+}
+
+/// Decodes an Avro zig-zag varint `int` (1..=5 bytes) starting at `data[pos]`, advancing `pos`.
+pub fn decode_varint_i32(data: [u8], mut pos: u64) -> i32 fails { Error } {
+    let start = pos
+    let acc: u32 = 0u32
+    let shift: u32 = 0u32
+    loop {
+        if pos >= data.len() {
+            fail Error.at(.UnexpectedEof, "unexpected EOF while decoding int varint", pos)
+        }
+        let b = data[pos]
+        pos += 1
+        if shift == 28u32 {
+            // 5th byte: only bits 0..3 fit in u32; continuation bit or upper bits overflow.
+            if (b & 0xf0u8) != 0u8 {
+                fail Error.at(.InvalidVarint, "int varint exceeds 32 bits", start)
+            }
+            acc |= (b.to_u32()) << 28u32
+            break
+        }
+        acc |= ((b & 0x7fu8).to_u32()) << shift
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        shift += 7u32
+    }
+    zigzag_decode_u32(acc)
+}
+
+/// Decodes an Avro zig-zag varint `long` (1..=10 bytes) starting at `data[pos]`, advancing `pos`.
+pub fn decode_varint_i64(data: [u8], mut pos: u64) -> i64 fails { Error } {
+    let start = pos
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if pos >= data.len() {
+            fail Error.at(.UnexpectedEof, "unexpected EOF while decoding long varint", pos)
+        }
+        let b = data[pos]
+        pos += 1
+        if shift == 63u64 {
+            // 10th byte: only bit 0 fits in u64; continuation bit or bits 1..6 overflow.
+            if b > 1u8 {
+                fail Error.at(.InvalidVarint, "long varint exceeds 64 bits", start)
+            }
+            acc |= (b.to_u64()) << 63u64
+            break
+        }
+        acc |= ((b & 0x7fu8).to_u64()) << shift
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        shift += 7u64
+    }
+    zigzag_decode_u64(acc)
+}
+
+/// Encodes `v` as 4-byte little-endian IEEE 754 single-precision float onto `out`.
+@inline
+pub fn encode_f32_le(v: f32, mut out: std.bytes.Bytes) {
+    out.push_u32_le(v.to_bits())
+}
+
+/// Decodes a 4-byte little-endian IEEE 754 single-precision float starting at `data[pos]`.
+pub fn decode_f32_le(data: [u8], mut pos: u64) -> f32 fails { Error } {
+    if data.len() - pos < 4 {
+        fail Error.at(.UnexpectedEof, "unexpected EOF while decoding float", pos)
+    }
+    let bits = std.bytes.load_u32_le(data, pos)
+    pos += 4
+    std.f32.from_bits(bits)
+}
+
+/// Encodes `v` as 8-byte little-endian IEEE 754 double-precision float onto `out`.
+@inline
+pub fn encode_f64_le(v: f64, mut out: std.bytes.Bytes) {
+    out.push_u64_le(v.to_bits())
+}
+
+/// Decodes an 8-byte little-endian IEEE 754 double-precision float starting at `data[pos]`.
+pub fn decode_f64_le(data: [u8], mut pos: u64) -> f64 fails { Error } {
+    if data.len() - pos < 8 {
+        fail Error.at(.UnexpectedEof, "unexpected EOF while decoding double", pos)
+    }
+    let bits = std.bytes.load_u64_le(data, pos)
+    pos += 8
+    std.f64.from_bits(bits)
+}

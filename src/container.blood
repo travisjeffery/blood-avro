@@ -1,0 +1,590 @@
+/// Apache Avro Object Container File (OCF) in-memory reader and writer supporting
+/// `null`, `deflate`, and `snappy` codecs, custom header metadata, multi-block framing,
+/// sync-marker validation, and reader-schema evolution. Pure (`caps: []`).
+namespace avro
+
+/// 4-byte Object Container File magic header (`"Obj\x01"`).
+pub const CONTAINER_MAGIC: [u8; 4] = [0x4fu8, 0x62u8, 0x6au8, 0x01u8]
+
+/// Byte length of an Object Container File sync marker.
+pub const SYNC_MARKER_LEN: u64 = 16
+
+/// Supported compression codecs for Avro Object Container Files.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// Uncompressed blocks (`"null"`).
+    Null
+    /// Raw RFC 1951 DEFLATE blocks (`"deflate"`).
+    Deflate
+    /// Raw Snappy compressed block followed by a 4-byte big-endian IEEE CRC-32 of the
+    /// uncompressed block (`"snappy"`).
+    Snappy
+}
+
+/// Returns the canonical Avro metadata name for `codec` (`"null"`, `"deflate"`, or `"snappy"`).
+pub fn Codec.name(codec: Codec) -> str {
+    match codec {
+        .Null => "null",
+        .Deflate => "deflate",
+        .Snappy => "snappy",
+    }
+}
+
+/// Parses an Avro `avro.codec` metadata string into a [[Codec]].
+pub fn Codec.from_name(name: str) -> Codec fails { Error } {
+    if name == "null" { return .Null }
+    if name == "deflate" { return .Deflate }
+    if name == "snappy" { return .Snappy }
+    fail Error.new(.UnsupportedCodec, "unsupported Avro container codec '$name'")
+}
+
+/// One raw key-value entry in a container file header metadata map.
+@derive(Eq, Show)
+pub struct MetaEntry {
+    pub key: str
+    pub value: Vec<u8>
+}
+
+/// Constructs a [[MetaEntry]] from a UTF-8 string key and raw byte value.
+pub fn MetaEntry.new(key: str, move value: Vec<u8>) -> MetaEntry {
+    MetaEntry { key: key.clone(), value }
+}
+
+/// Constructs a [[MetaEntry]] whose value is the UTF-8 bytes of `text`.
+pub fn MetaEntry.from_str(key: str, text: str) -> MetaEntry {
+    MetaEntry { key: key.clone(), value: std.bytes.of_str(text) }
+}
+
+/// Options for writing an Avro Object Container File.
+pub struct ContainerOptions {
+    /// Compression codec for data blocks (default [[Codec.Null]]).
+    pub codec: Codec = .Null
+    /// Number of objects per block before auto-flushing (`0` disables auto-flush; flush
+    /// manually or on `finish`).
+    pub block_size: u64 = 1_000
+    /// Optional explicit 16-byte sync marker. When `.None`, a deterministic 16-byte marker
+    /// is derived from the schema and metadata so writing stays pure (`caps: []`).
+    pub sync: Option<[u8; 16]> = .None
+    /// Additional user metadata entries written into the container header (keys starting with
+    /// `"avro."` are reserved; `avro.schema` and `avro.codec` are written automatically).
+    pub metadata: Vec<MetaEntry> = []
+    /// Binary encoding options applied to each datum inside data blocks.
+    pub encode: EncodeOptions = EncodeOptions {}
+}
+
+/// Returns the default [[ContainerOptions]] (`Codec.Null`, `block_size: 1000`).
+pub fn ContainerOptions.default() -> ContainerOptions {
+    ContainerOptions {}
+}
+
+/// Parsed Object Container File header.
+pub struct ContainerHeader {
+    pub schema: Schema
+    pub schema_json: str
+    pub codec: Codec
+    pub sync: [u8; 16]
+    pub metadata: Vec<MetaEntry>
+}
+
+/// Borrows the raw value bytes for metadata key `key`, or `.None` if absent.
+pub fn ContainerHeader.meta_view(h: ContainerHeader, key: str) -> Option<view Vec<u8>> {
+    for i in 0..h.metadata.len() {
+        if h.metadata[i].key == key {
+            return .Some(h.metadata[i].value)
+        }
+    }
+    .None
+}
+
+/// Complete decoded contents of an Avro Object Container File.
+pub struct ContainerData {
+    pub header: ContainerHeader
+    pub values: Vec<Value>
+}
+
+/// Streaming multi-block writer for Apache Avro Object Container Files.
+pub struct ContainerWriter {
+    priv schema: Schema
+    priv header: ContainerHeader
+    priv options: ContainerOptions
+    priv out: std.bytes.Bytes
+    priv block_buf: std.bytes.Bytes
+    priv block_count: u64
+}
+
+/// Creates a new [[ContainerWriter]] and emits the container file header (`magic`,
+/// `meta`, and 16-byte `sync` marker).
+pub fn ContainerWriter.new(schema: Schema, options: ContainerOptions) -> ContainerWriter fails { Error } {
+    let schema_json: str = if schema.source_json.len() > 0 {
+        schema.source_json.clone()
+    } else {
+        canonical_form(schema)?
+    }
+    let meta: Vec<MetaEntry> = []
+    meta.push(MetaEntry.from_str("avro.schema", schema_json))
+    meta.push(MetaEntry.from_str("avro.codec", options.codec.name()))
+    for i in 0..options.metadata.len() {
+        let entry = options.metadata[i]
+        if entry.key == "avro.schema" || entry.key == "avro.codec" {
+            fail Error.new(.InvalidHeader, "metadata key '${entry.key}' is reserved and set automatically")
+        }
+        meta.push(entry.clone())
+    }
+    let sync: [u8; 16] = match options.sync {
+        .Some(s) => s,
+        .None => derive_sync_marker(schema_json, options.codec.name(), meta),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    write_container_header(meta, sync, mut out)
+    let header = ContainerHeader {
+        schema: schema.clone(),
+        schema_json,
+        codec: options.codec,
+        sync,
+        metadata: meta,
+    }
+    ContainerWriter {
+        schema: schema.clone(),
+        header,
+        options: options.clone(),
+        out,
+        block_buf: std.bytes.Bytes.new(),
+        block_count: 0,
+    }
+}
+
+/// Borrows the [[ContainerHeader]] written by this writer.
+pub fn ContainerWriter.header(w: ContainerWriter) -> view ContainerHeader {
+    w.header
+}
+
+/// Appends one datum `value` to the current block, automatically flushing the block when
+/// `options.block_size` is reached.
+pub fn ContainerWriter.append(mut w: ContainerWriter, value: Value) -> () fails { Error } {
+    encode_into_with(w.schema, value, w.options.encode, mut w.block_buf)?
+    w.block_count += 1
+    if w.options.block_size > 0 && w.block_count >= w.options.block_size {
+        w.flush_block()?
+    }
+}
+
+/// Compresses and flushes all currently buffered objects as one container data block
+/// followed by the 16-byte sync marker. No-op if the current block is empty.
+pub fn ContainerWriter.flush_block(mut w: ContainerWriter) -> () fails { Error } {
+    if w.block_count == 0 { return }
+    let compressed = compress_block(w.options.codec, w.block_buf.view_of())?
+    encode_varint_i64(w.block_count.to_i64(), mut w.out)
+    encode_varint_i64(compressed.len().to_i64(), mut w.out)
+    w.out.push_bytes(compressed)
+    w.out.push_bytes(w.header.sync)
+    w.block_buf.clear()
+    w.block_count = 0
+}
+
+/// Flushes any remaining buffered objects and returns the complete serialized container file.
+pub fn ContainerWriter.finish(move w: ContainerWriter) -> Vec<u8> fails { Error } {
+    w.flush_block()?
+    w.out.into_vec()
+}
+
+/// Streaming block-by-block reader for Apache Avro Object Container Files.
+pub struct ContainerReader {
+    priv data: Vec<u8>
+    priv pos: u64
+    priv header: ContainerHeader
+    priv limits: Limits
+    priv total_objects: u64
+}
+
+/// Opens an Avro Object Container File from `data` using [[Limits.default]], parsing and
+/// validating its header.
+pub fn ContainerReader.open(move data: Vec<u8>) -> ContainerReader fails { Error } {
+    ContainerReader.open_with(move data, Limits.default())?
+}
+
+/// Opens an Avro Object Container File from `data` enforcing `limits`.
+pub fn ContainerReader.open_with(move data: Vec<u8>, limits: Limits) -> ContainerReader fails { Error } {
+    let pos: u64 = 0
+    let header = parse_container_header(data.view_of(), mut pos, limits)?
+    ContainerReader {
+        data,
+        pos,
+        header,
+        limits,
+        total_objects: 0,
+    }
+}
+
+/// Borrows the parsed [[ContainerHeader]].
+pub fn ContainerReader.header(r: ContainerReader) -> view ContainerHeader {
+    r.header
+}
+
+/// Reads and decodes the next data block using the file's writer schema, returning `.None`
+/// at clean EOF.
+pub fn ContainerReader.next_block(mut r: ContainerReader) -> Option<Vec<Value>> fails { Error } {
+    let .Some((count, raw)) = read_next_raw_block(r.data.view_of(), mut r.pos, r.header.codec, r.header.sync, r.limits, mut r.total_objects)? else {
+        return .None
+    }
+    let values: Vec<Value> = Vec.with_capacity(count)
+    let bpos: u64 = 0
+    let raw_view = raw.view_of()
+    for _ in 0..count {
+        let v = decode_prefix(r.header.schema, raw_view, mut bpos, r.limits)?
+        values.push(move v)
+    }
+    if bpos != raw_view.len() {
+        fail Error.at(.TrailingBytes, "trailing bytes inside container block after decoding $count objects", r.pos)
+    }
+    .Some(values)
+}
+
+/// Reads and decodes the next data block using schema evolution from the file's writer schema
+/// into `reader_schema`, returning `.None` at clean EOF.
+pub fn ContainerReader.next_block_resolved(mut r: ContainerReader, reader_schema: Schema) -> Option<Vec<Value>> fails { Error } {
+    let .Some((count, raw)) = read_next_raw_block(r.data.view_of(), mut r.pos, r.header.codec, r.header.sync, r.limits, mut r.total_objects)? else {
+        return .None
+    }
+    let values: Vec<Value> = Vec.with_capacity(count)
+    let bpos: u64 = 0
+    let raw_view = raw.view_of()
+    for _ in 0..count {
+        let v = decode_resolved_prefix(r.header.schema, reader_schema, raw_view, mut bpos, r.limits)?
+        values.push(move v)
+    }
+    if bpos != raw_view.len() {
+        fail Error.at(.TrailingBytes, "trailing bytes inside container block after resolving $count objects", r.pos)
+    }
+    .Some(values)
+}
+
+/// Reads and decodes all remaining blocks into a single `Vec<Value>`.
+pub fn ContainerReader.read_all(mut r: ContainerReader) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    while r.next_block()? is .Some(block) {
+        Vec.append_move(mut out, move block)
+    }
+    out
+}
+
+/// Reads and resolves all remaining blocks against `reader_schema` into a single `Vec<Value>`.
+pub fn ContainerReader.read_all_resolved(mut r: ContainerReader, reader_schema: Schema) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    while r.next_block_resolved(reader_schema)? is .Some(block) {
+        Vec.append_move(mut out, move block)
+    }
+    out
+}
+
+/// Writes `values` into an in-memory Avro Object Container File using `schema` and `options`.
+pub fn write_container(schema: Schema, values: Vec<Value>, options: ContainerOptions) -> Vec<u8> fails { Error } {
+    let w = ContainerWriter.new(schema, options)?
+    for i in 0..values.len() {
+        w.append(values[i])?
+    }
+    w.finish()?
+}
+
+/// Reads an entire Avro Object Container File from `data` using [[Limits.default]].
+pub fn read_container(data: [u8]) -> ContainerData fails { Error } {
+    read_container_with(data, Limits.default())?
+}
+
+/// Reads an entire Avro Object Container File from `data` enforcing `limits`.
+pub fn read_container_with(data: [u8], limits: Limits) -> ContainerData fails { Error } {
+    let pos: u64 = 0
+    let header = parse_container_header(data, mut pos, limits)?
+    let values: Vec<Value> = []
+    let total: u64 = 0
+    loop {
+        let .Some((count, raw)) = read_next_raw_block(data, mut pos, header.codec, header.sync, limits, mut total)? else {
+            break
+        }
+        let bpos: u64 = 0
+        let raw_view = raw.view_of()
+        for _ in 0..count {
+            let v = decode_prefix(header.schema, raw_view, mut bpos, limits)?
+            values.push(move v)
+        }
+        if bpos != raw_view.len() {
+            fail Error.at(.TrailingBytes, "trailing bytes inside container block", pos)
+        }
+    }
+    ContainerData { header, values }
+}
+
+/// Reads an entire Avro Object Container File from `data`, evolving every datum from the
+/// file's embedded writer schema into `reader_schema`, using [[Limits.default]].
+pub fn read_container_resolved(data: [u8], reader_schema: Schema) -> ContainerData fails { Error } {
+    read_container_resolved_with(data, reader_schema, Limits.default())?
+}
+
+/// Reads an entire Avro Object Container File from `data` with schema evolution into
+/// `reader_schema`, enforcing `limits`.
+pub fn read_container_resolved_with(data: [u8], reader_schema: Schema, limits: Limits) -> ContainerData fails { Error } {
+    let pos: u64 = 0
+    let header = parse_container_header(data, mut pos, limits)?
+    let values: Vec<Value> = []
+    let total: u64 = 0
+    loop {
+        let .Some((count, raw)) = read_next_raw_block(data, mut pos, header.codec, header.sync, limits, mut total)? else {
+            break
+        }
+        let bpos: u64 = 0
+        let raw_view = raw.view_of()
+        for _ in 0..count {
+            let v = decode_resolved_prefix(header.schema, reader_schema, raw_view, mut bpos, limits)?
+            values.push(move v)
+        }
+        if bpos != raw_view.len() {
+            fail Error.at(.TrailingBytes, "trailing bytes inside container block", pos)
+        }
+    }
+    ContainerData { header, values }
+}
+
+/// Derives a deterministic 16-byte sync marker from header fields so pure in-memory
+/// container writing requires no randomness capability.
+priv fn derive_sync_marker(schema_json: str, codec_name: str, meta: Vec<MetaEntry>) -> [u8; 16] {
+    let seed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    seed_buf.push_str(schema_json)
+    seed_buf.push_byte(0u8)
+    seed_buf.push_str(codec_name)
+    for i in 0..meta.len() {
+        seed_buf.push_byte(0xffu8)
+        seed_buf.push_str(meta[i].key)
+        seed_buf.push_bytes(meta[i].value)
+    }
+    let h1: u64 = rabin_fingerprint_bytes(seed_buf.view_of())
+    let h2: u64 = std.hash.fnv1a(seed_buf.view_of())
+    [
+        (h1 & 0xff).to_u8(),
+        ((h1 >> 8) & 0xff).to_u8(),
+        ((h1 >> 16) & 0xff).to_u8(),
+        ((h1 >> 24) & 0xff).to_u8(),
+        ((h1 >> 32) & 0xff).to_u8(),
+        ((h1 >> 40) & 0xff).to_u8(),
+        ((h1 >> 48) & 0xff).to_u8(),
+        ((h1 >> 56) & 0xff).to_u8(),
+        (h2 & 0xff).to_u8(),
+        ((h2 >> 8) & 0xff).to_u8(),
+        ((h2 >> 16) & 0xff).to_u8(),
+        ((h2 >> 24) & 0xff).to_u8(),
+        ((h2 >> 32) & 0xff).to_u8(),
+        ((h2 >> 40) & 0xff).to_u8(),
+        ((h2 >> 48) & 0xff).to_u8(),
+        ((h2 >> 56) & 0xff).to_u8(),
+    ]
+}
+
+priv fn write_container_header(meta: Vec<MetaEntry>, sync: [u8; 16], mut out: std.bytes.Bytes) {
+    out.push_bytes(CONTAINER_MAGIC)
+    if meta.len() > 0 {
+        encode_varint_i64(meta.len().to_i64(), mut out)
+        for i in 0..meta.len() {
+            let k = meta[i].key
+            encode_varint_i64(k.len().to_i64(), mut out)
+            out.push_str(k)
+            let v = meta[i].value
+            encode_varint_i64(v.len().to_i64(), mut out)
+            out.push_bytes(v)
+        }
+    }
+    out.push_byte(0u8)
+    out.push_bytes(sync)
+}
+
+priv fn parse_container_header(data: [u8], mut pos: u64, limits: Limits) -> ContainerHeader fails { Error } {
+    if data.len() - pos < 4 {
+        fail Error.at(.UnexpectedEof, "truncated container magic", pos)
+    }
+    if data[pos] != CONTAINER_MAGIC[0] || data[pos + 1] != CONTAINER_MAGIC[1]
+        || data[pos + 2] != CONTAINER_MAGIC[2] || data[pos + 3] != CONTAINER_MAGIC[3]
+    {
+        fail Error.at(.InvalidMagic, "invalid Avro Object Container File magic (expected Obj\\x01)", pos)
+    }
+    pos += 4
+    // Header metadata is an Avro map of bytes.
+    let meta: Vec<MetaEntry> = []
+    let schema_json: Option<str> = .None
+    let codec_name: Option<str> = .None
+    loop {
+        let (count, block_end) = decode_block_header(data, mut pos, meta.len(), limits)?
+        if count == 0 { break }
+        match block_end {
+            .Some(end_off) => {
+                let sub = data[0..end_off]
+                for _ in 0..count {
+                    let k = decode_utf8_string(sub, mut pos, limits)?
+                    let v = decode_raw_bytes(sub, mut pos, limits)?
+                    record_meta_key(k, v, mut schema_json, mut codec_name, pos)?
+                    meta.push(MetaEntry { key: move k, value: move v })
+                }
+                if pos != end_off {
+                    fail Error.at(.InvalidHeader, "header metadata block byte size mismatch", pos)
+                }
+            },
+            .None => {
+                for _ in 0..count {
+                    let k = decode_utf8_string(data, mut pos, limits)?
+                    let v = decode_raw_bytes(data, mut pos, limits)?
+                    record_meta_key(k, v, mut schema_json, mut codec_name, pos)?
+                    meta.push(MetaEntry { key: move k, value: move v })
+                }
+            },
+        }
+    }
+    if data.len() - pos < SYNC_MARKER_LEN {
+        fail Error.at(.UnexpectedEof, "truncated container header sync marker", pos)
+    }
+    let sync: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        sync[i] = data[pos + i]
+    }
+    pos += 16
+    let .Some(sjson) = schema_json else {
+        fail Error.at(.MissingSchemaMetadata, "container header missing required 'avro.schema' metadata", pos)
+    }
+    let schema = parse_schema_with(sjson, limits)?
+    let codec: Codec = match codec_name {
+        .None => .Null,
+        .Some(cname) => Codec.from_name(cname)?,
+    }
+    ContainerHeader {
+        schema,
+        schema_json: sjson,
+        codec,
+        sync,
+        metadata: meta,
+    }
+}
+
+priv fn record_meta_key(
+    k: str,
+    v: Vec<u8>,
+    mut schema_json: Option<str>,
+    mut codec_name: Option<str>,
+    pos: u64,
+) -> () fails { Error } {
+    if k == "avro.schema" {
+        let s = try { std.text.from_utf8_slice(v.view_of())? } catch {
+            std.Malformed { .. } => fail Error.at(.InvalidUtf8, "avro.schema metadata is not valid UTF-8", pos)
+        }
+        schema_json = .Some(move s)
+    } else if k == "avro.codec" {
+        let s = try { std.text.from_utf8_slice(v.view_of())? } catch {
+            std.Malformed { .. } => fail Error.at(.InvalidUtf8, "avro.codec metadata is not valid UTF-8", pos)
+        }
+        codec_name = .Some(move s)
+    }
+}
+
+priv fn read_next_raw_block(
+    data: [u8],
+    mut pos: u64,
+    codec: Codec,
+    sync: [u8; 16],
+    limits: Limits,
+    mut total_objects: u64,
+) -> Option<(u64, Vec<u8>)> fails { Error } {
+    if pos == data.len() {
+        return .None
+    }
+    let start = pos
+    let count_i = decode_varint_i64(data, mut pos)?
+    if count_i < 0 {
+        fail Error.at(.NegativeLength, "negative container block object count", start)
+    }
+    let count = count_i.to_u64()
+    if count > limits.max_block_count {
+        fail Error.at(.LimitExceeded, "container block count $count exceeds max_block_count", start)
+    }
+    if count > limits.max_items || total_objects > limits.max_items - count {
+        fail Error.at(.LimitExceeded, "total container objects exceed max_items", start)
+    }
+    let sz_pos = pos
+    let comp_len_i = decode_varint_i64(data, mut pos)?
+    if comp_len_i < 0 {
+        fail Error.at(.NegativeLength, "negative container block byte size", sz_pos)
+    }
+    let comp_len = comp_len_i.to_u64()
+    if comp_len > limits.max_bytes {
+        fail Error.at(.LimitExceeded, "container block byte size $comp_len exceeds max_bytes", sz_pos)
+    }
+    if comp_len > data.len() - pos {
+        fail Error.at(.UnexpectedEof, "truncated container block payload", pos)
+    }
+    let payload_start = pos
+    pos += comp_len
+    if data.len() - pos < SYNC_MARKER_LEN {
+        fail Error.at(.UnexpectedEof, "truncated container block sync marker", pos)
+    }
+    for i in 0..16 {
+        if data[pos + i] != sync[i] {
+            fail Error.at(.SyncMarkerMismatch, "container block sync marker mismatch", pos)
+        }
+    }
+    pos += 16
+    total_objects += count
+    let compressed = data[payload_start..payload_start + comp_len]
+    let raw = decompress_block(codec, compressed, limits)?
+    .Some((count, raw))
+}
+
+priv fn compress_block(codec: Codec, raw: [u8]) -> Vec<u8> fails { Error } {
+    match codec {
+        .Null => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+            out.push_bytes(raw)
+            out.into_vec()
+        },
+        .Deflate => std.compress.deflate.deflate(raw),
+        .Snappy => {
+            let comp = try { snappy.compress(raw)? } catch {
+                e => fail Error.new(.CompressFailed, "snappy block compression failed: ${std.text.show(e)}")
+            }
+            let crc: u32 = std.hash.crc32(raw)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(comp.len() + 4)
+            out.push_bytes(comp)
+            out.push_u32_be(crc)
+            out.into_vec()
+        },
+    }
+}
+
+priv fn decompress_block(codec: Codec, compressed: [u8], limits: Limits) -> Vec<u8> fails { Error } {
+    match codec {
+        .Null => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len())
+            out.push_bytes(compressed)
+            out.into_vec()
+        },
+        .Deflate => {
+            try {
+                std.compress.deflate.inflate_raw(compressed, limits.max_bytes)?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => fail Error.new(.LimitExceeded, "deflate block exceeds max_bytes limit"),
+                std.compress.deflate.Error.Truncated => fail Error.new(.UnexpectedEof, "truncated deflate block"),
+                e => fail Error.new(.DecompressFailed, "corrupt deflate block: ${std.text.show(e)}"),
+            }
+        },
+        .Snappy => {
+            if compressed.len() < 4 {
+                fail Error.new(.UnexpectedEof, "snappy block shorter than 4-byte CRC-32 trailer")
+            }
+            let payload_len = compressed.len() - 4
+            let payload = compressed[0..payload_len]
+            let expected_crc: u32 = std.bytes.load_u32_be(compressed, payload_len)
+            let raw = try { snappy.decompress(payload, limits.max_bytes)? } catch {
+                snappy.Error.OutputTooLarge => fail Error.new(.LimitExceeded, "snappy block exceeds max_bytes limit"),
+                snappy.Error.Truncated => fail Error.new(.UnexpectedEof, "truncated snappy block"),
+                e => fail Error.new(.DecompressFailed, "corrupt snappy block: ${std.text.show(e)}"),
+            }
+            let actual_crc: u32 = std.hash.crc32(raw.view_of())
+            if actual_crc != expected_crc {
+                fail Error.new(.ChecksumMismatch, "snappy block CRC-32 mismatch")
+            }
+            raw
+        },
+    }
+}

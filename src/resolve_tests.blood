@@ -1,0 +1,201 @@
+/// Unit and edge-case tests for Apache Avro schema resolution / evolution rules.
+namespace avro
+
+priv fn expect_resolve_err(writer: Schema, reader: Schema, data: [u8], want: ErrorKind) needs { std.test.Asserts } {
+    let res = try decode_resolved(writer, reader, data)
+    match res {
+        .Ok(_) => std.test.fail_msg("expected resolution error ${std.text.show(want)}"),
+        .Err(e) => assert e.kind == want,
+    }
+}
+
+test "numeric and string/bytes primitive promotions per Avro spec" {
+    let s_int = parse_schema("\"int\"")?
+    let s_long = parse_schema("\"long\"")?
+    let s_float = parse_schema("\"float\"")?
+    let s_double = parse_schema("\"double\"")?
+    let s_bytes = parse_schema("\"bytes\"")?
+    let s_str = parse_schema("\"string\"")?
+
+    let wire_int = encode(s_int, .Int(-42))?
+    assert decode_resolved(s_int, s_long, wire_int)? == .Long(-42)
+    assert decode_resolved(s_int, s_float, wire_int)? == .Float(-42.0f32)
+    assert decode_resolved(s_int, s_double, wire_int)? == .Double(-42.0f64)
+
+    let wire_long = encode(s_long, .Long(1024))?
+    assert decode_resolved(s_long, s_float, wire_long)? == .Float(1024.0f32)
+    assert decode_resolved(s_long, s_double, wire_long)? == .Double(1024.0f64)
+
+    let wire_float = encode(s_float, .Float(2.5f32))?
+    assert decode_resolved(s_float, s_double, wire_float)? == .Double(2.5f64)
+
+    let wire_str = encode(s_str, .String("hello"))?
+    assert decode_resolved(s_str, s_bytes, wire_str)? == .Bytes(std.bytes.of_str("hello"))
+
+    let wire_bytes = encode(s_bytes, .Bytes(std.bytes.of_str("world")))?
+    assert decode_resolved(s_bytes, s_str, wire_bytes)? == .String("world")
+
+    // Invalid UTF-8 bytes promoted to string fails with InvalidUtf8
+    let bad_bytes = encode(s_bytes, .Bytes([0xffu8, 0xfeu8]))?
+    expect_resolve_err(s_bytes, s_str, bad_bytes, .InvalidUtf8)
+
+    // Disallowed narrowing / cross-type promotions
+    expect_resolve_err(s_long, s_int, wire_long, .IncompatibleSchema)
+    expect_resolve_err(s_double, s_float, encode(s_double, .Double(1.0))?, .IncompatibleSchema)
+    expect_resolve_err(s_str, s_int, wire_str, .IncompatibleSchema)
+    assert !can_read(s_long, s_int)
+    assert can_read(s_int, s_double)
+}
+
+test "record evolution: field reordering, defaults, extra field skipping, and aliases" {
+    let writer = parse_schema(r#"{
+        "type": "record",
+        "name": "UserV1",
+        "namespace": "acme",
+        "fields": [
+            {"name": "id", "type": "int"},
+            {"name": "dropped_list", "type": {"type": "array", "items": "string"}},
+            {"name": "full_name", "type": "string"}
+        ]
+    }"#)?
+    let reader = parse_schema(r#"{
+        "type": "record",
+        "name": "User",
+        "namespace": "acme",
+        "aliases": ["UserV1"],
+        "fields": [
+            {"name": "name", "type": "string", "aliases": ["full_name"]},
+            {"name": "active", "type": "boolean", "default": true},
+            {"name": "id", "type": "long"}
+        ]
+    }"#)?
+    assert can_read(writer, reader)
+
+    let val = Value.Record([
+        RecordField.new("id", .Int(99)),
+        RecordField.new("dropped_list", .Array([.String("drop1"), .String("drop2")])),
+        RecordField.new("full_name", .String("Ada Lovelace")),
+    ])
+    // Encode with negative block sizes so skipping exercises O(1) block skipping too!
+    let wire = encode_with(writer, val, EncodeOptions { use_block_sizes: true })?
+    let evolved = decode_resolved(writer, reader, wire)?
+    assert evolved == Value.Record([
+        RecordField.new("name", .String("Ada Lovelace")),
+        RecordField.new("active", .Boolean(true)),
+        RecordField.new("id", .Long(99)),
+    ])
+}
+
+test "record resolution fails cleanly on missing reader default or name mismatch" {
+    let writer = parse_schema(r#"{
+        "type": "record",
+        "name": "A",
+        "fields": [{"name": "x", "type": "int"}]
+    }"#)?
+    let reader_no_default = parse_schema(r#"{
+        "type": "record",
+        "name": "A",
+        "fields": [
+            {"name": "x", "type": "int"},
+            {"name": "y", "type": "string"}
+        ]
+    }"#)?
+    let wire = encode(writer, Value.Record([RecordField.new("x", .Int(1))]))?
+    expect_resolve_err(writer, reader_no_default, wire, .MissingFieldDefault)
+    assert !can_read(writer, reader_no_default)
+
+    let reader_wrong_name = parse_schema(r#"{
+        "type": "record",
+        "name": "B",
+        "fields": [{"name": "x", "type": "int"}]
+    }"#)?
+    expect_resolve_err(writer, reader_wrong_name, wire, .IncompatibleSchema)
+    assert !can_read(writer, reader_wrong_name)
+}
+
+test "enum evolution: reordered symbols, aliases, default fallback, and missing symbol error" {
+    let writer = parse_schema(r#"{
+        "type": "enum",
+        "name": "OldStatus",
+        "namespace": "app",
+        "symbols": ["PENDING", "RUNNING", "EXPIRED"]
+    }"#)?
+    let reader_with_default = parse_schema(r#"{
+        "type": "enum",
+        "name": "Status",
+        "namespace": "app",
+        "aliases": ["OldStatus"],
+        "symbols": ["UNKNOWN", "RUNNING", "PENDING"],
+        "default": "UNKNOWN"
+    }"#)?
+    assert can_read(writer, reader_with_default)
+
+    // PENDING moved from index 0 -> index 2
+    let w_pending = encode(writer, .Enum { index: 0, symbol: "PENDING" })?
+    assert decode_resolved(writer, reader_with_default, w_pending)? == .Enum { index: 2, symbol: "PENDING" }
+
+    // EXPIRED removed in reader -> resolves to reader enum default UNKNOWN (index 0)
+    let w_expired = encode(writer, .Enum { index: 2, symbol: "EXPIRED" })?
+    assert decode_resolved(writer, reader_with_default, w_expired)? == .Enum { index: 0, symbol: "UNKNOWN" }
+
+    // Without enum default, EXPIRED fails with IncompatibleSchema
+    let reader_no_default = parse_schema(r#"{
+        "type": "enum",
+        "name": "Status",
+        "namespace": "app",
+        "aliases": ["OldStatus"],
+        "symbols": ["RUNNING", "PENDING"]
+    }"#)?
+    assert !can_read(writer, reader_no_default)
+    expect_resolve_err(writer, reader_no_default, w_expired, .IncompatibleSchema)
+}
+
+test "union evolution: writer union, reader union, union-to-union, and exact match preference" {
+    let s_int = parse_schema("\"int\"")?
+    let s_str = parse_schema("\"string\"")?
+    let s_null_long = parse_schema(r#"["null", "long"]"#)?
+    let s_long_int = parse_schema(r#"["long", "int"]"#)?
+    let s_null_str = parse_schema(r#"["null", "string"]"#)?
+
+    // Non-union int -> reader union ["null", "long"] promotes to branch 1 (long)
+    let w_int = encode(s_int, .Int(5))?
+    assert decode_resolved(s_int, s_null_long, w_int)? == Value.union_branch(1, .Long(5))
+
+    // Non-union int -> reader union ["long", "int"] prefers exact match branch 1 (int)
+    assert decode_resolved(s_int, s_long_int, w_int)? == Value.union_branch(1, .Int(5))
+
+    // Non-union string -> reader union ["null", "long"] has no matching branch
+    expect_resolve_err(s_str, s_null_long, encode(s_str, .String("nope"))?, .UnmatchedUnionBranch)
+
+    // Writer union ["null", "int"] -> non-union reader "long" when datum is int branch
+    let s_null_int = parse_schema(r#"["null", "int"]"#)?
+    let w_u_int = encode(s_null_int, Value.union_branch(1, .Int(77)))?
+    assert decode_resolved(s_null_int, parse_schema("\"long\"")?, w_u_int)? == .Long(77)
+
+    // Union-to-union with reordered branches and promotion
+    let s_u_reader = parse_schema(r#"["double", "null"]"#)?
+    assert decode_resolved(s_null_int, s_u_reader, w_u_int)? == Value.union_branch(0, .Double(77.0))
+    let w_u_null = encode(s_null_int, Value.union_branch(0, .Null))?
+    assert decode_resolved(s_null_int, s_u_reader, w_u_null)? == Value.union_branch(1, .Null)
+
+    // Static check_compatibility on incompatible union
+    assert !can_read(s_null_int, s_null_str)
+    assert can_read(s_null_int, s_u_reader)
+}
+
+test "fixed alias matching and size mismatch, plus recursive schema compatibility" {
+    let wf = parse_schema(r#"{"type": "fixed", "name": "OldId", "size": 4}"#)?
+    let rf_ok = parse_schema(r#"{"type": "fixed", "name": "Id", "aliases": ["OldId"], "size": 4}"#)?
+    let rf_bad_sz = parse_schema(r#"{"type": "fixed", "name": "Id", "aliases": ["OldId"], "size": 8}"#)?
+
+    let wire = encode(wf, .Fixed([1u8, 2u8, 3u8, 4u8]))?
+    assert decode_resolved(wf, rf_ok, wire)? == .Fixed([1u8, 2u8, 3u8, 4u8])
+    assert can_read(wf, rf_ok)
+    assert !can_read(wf, rf_bad_sz)
+    expect_resolve_err(wf, rf_bad_sz, wire, .IncompatibleSchema)
+
+    // Recursive record compatibility terminates cleanly
+    let rec_w = parse_schema(r#"{"type":"record","name":"Node","fields":[{"name":"v","type":"int"},{"name":"next","type":["null","Node"]}]}"#)?
+    let rec_r = parse_schema(r#"{"type":"record","name":"Node","fields":[{"name":"v","type":"long"},{"name":"next","type":["null","Node"]}]}"#)?
+    assert can_read(rec_w, rec_r)
+}

@@ -1,0 +1,170 @@
+/// Unit and edge-case tests for Apache Avro Object Container Files (OCF): multi-block
+/// reading/writing, `null`, `deflate`, and `snappy` codecs, custom metadata, sync-marker
+/// validation, schema evolution on read, and corrupt/truncated error handling.
+namespace avro
+
+priv fn sample_user_schema() -> Schema fails { Error } {
+    parse_schema(r#"{
+        "type": "record",
+        "name": "User",
+        "namespace": "example",
+        "fields": [
+            {"name": "id", "type": "int"},
+            {"name": "name", "type": "string"},
+            {"name": "score", "type": "double"}
+        ]
+    }"#)?
+}
+
+priv fn sample_users(count: u64) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(.Record([
+            RecordField.new("id", .Int(i.to_i32())),
+            RecordField.new("name", .String("user_$i")),
+            RecordField.new("score", .Double((i.to_f64()) * 1.5)),
+        ]))
+    }
+    out
+}
+
+test "container file multi-block round-trip with null, deflate, and snappy codecs" {
+    let schema = sample_user_schema()?
+    let users = sample_users(7)
+    let codecs: Vec<Codec> = [.Null, .Deflate, .Snappy]
+
+    for c_idx in 0..codecs.len() {
+        let codec = codecs[c_idx]
+        let sync: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let opts = ContainerOptions {
+            codec,
+            block_size: 2, // 7 users -> 4 blocks (2, 2, 2, 1)
+            sync: .Some(sync),
+            metadata: [MetaEntry.from_str("app.creator", "blood-avro")],
+        }
+        let ocf = write_container(schema, users, opts)?
+        // Magic must be "Obj\x01"
+        assert ocf.len() >= 4
+        assert ocf[0] == 'O' && ocf[1] == 'b' && ocf[2] == 'j' && ocf[3] == 1u8
+
+        // One-shot read
+        let data = read_container(ocf)?
+        assert data.header.codec == codec
+        assert data.header.sync == sync
+        assert data.header.meta_view("app.creator") is .Some(v) && std.bytes.eq(v.view_of(), std.bytes.of_str("blood-avro"))
+        assert data.values.len() == users.len()
+        for i in 0..users.len() {
+            assert data.values[i] == users[i]
+        }
+
+        // Streaming block-by-block read verifies 4 blocks: 2, 2, 2, 1
+        let reader = ContainerReader.open(move ocf)?
+        let block_sizes: Vec<u64> = []
+        while reader.next_block()? is .Some(blk) {
+            block_sizes.push(blk.len())
+        }
+        assert block_sizes.len() == 4
+        assert block_sizes[0] == 2 && block_sizes[1] == 2 && block_sizes[2] == 2 && block_sizes[3] == 1
+    }
+}
+
+test "container file streaming writer with explicit flush_block and empty container" {
+    let schema = parse_schema("\"string\"")?
+    let w = ContainerWriter.new(schema, ContainerOptions { codec: .Deflate, block_size: 0 })?
+    w.append(.String("first"))?
+    w.flush_block()?
+    w.append(.String("second"))?
+    w.append(.String("third"))?
+    let bytes = w.finish()?
+
+    let r = ContainerReader.open(move bytes)?
+    let .Some(b1) = r.next_block()? else { std.test.fail_msg("expected block 1"); return }
+    assert b1.len() == 1 && b1[0] == .String("first")
+    let .Some(b2) = r.next_block()? else { std.test.fail_msg("expected block 2"); return }
+    assert b2.len() == 2 && b2[0] == .String("second") && b2[1] == .String("third")
+    assert r.next_block()? is .None
+
+    // Empty container (0 objects, header only)
+    let empty_bytes = write_container(schema, [], ContainerOptions.default())?
+    let empty_data = read_container(empty_bytes)?
+    assert empty_data.values.len() == 0
+}
+
+test "container file reader-schema evolution across blocks" {
+    let writer_schema = sample_user_schema()?
+    let reader_schema = parse_schema(r#"{
+        "type": "record",
+        "name": "User",
+        "namespace": "example",
+        "fields": [
+            {"name": "name", "type": "string"},
+            {"name": "id", "type": "long"},
+            {"name": "role", "type": "string", "default": "member"}
+        ]
+    }"#)?
+    let users = sample_users(5)
+    let ocf = write_container(writer_schema, users, ContainerOptions { codec: .Snappy, block_size: 2 })?
+    let evolved = read_container_resolved(ocf, reader_schema)?
+    assert evolved.values.len() == 5
+    assert evolved.values[3] == Value.Record([
+        RecordField.new("name", .String("user_3")),
+        RecordField.new("id", .Long(3)),
+        RecordField.new("role", .String("member")),
+    ])
+}
+
+test "container file rejects corrupt magic, bad sync marker, bad snappy CRC, bad codec, and truncation" {
+    let schema = parse_schema("\"int\"")?
+
+    // Bad magic
+    assert (try read_container([0x00u8, 0x01u8, 0x02u8, 0x03u8])) is .Err(Error { kind: .InvalidMagic, .. })
+    // Truncated magic
+    assert (try read_container([0x4fu8, 0x62u8])) is .Err(Error { kind: .UnexpectedEof, .. })
+
+    // Missing avro.schema metadata
+    let no_schema: std.bytes.Bytes = std.bytes.Bytes.new()
+    no_schema.push_bytes(CONTAINER_MAGIC)
+    no_schema.push_byte(0u8) // empty metadata map
+    no_schema.push_bytes([0u8; 16])
+    assert (try read_container(no_schema.view_of())) is .Err(Error { kind: .MissingSchemaMetadata, .. })
+
+    // Unsupported codec in metadata
+    let bad_codec: std.bytes.Bytes = std.bytes.Bytes.new()
+    let meta: Vec<MetaEntry> = [
+        MetaEntry.from_str("avro.schema", "\"int\""),
+        MetaEntry.from_str("avro.codec", "bzip2"),
+    ]
+    write_container_header(meta, [0u8; 16], mut bad_codec)
+    assert (try read_container(bad_codec.view_of())) is .Err(Error { kind: .UnsupportedCodec, .. })
+
+    // Corrupted sync marker on block tail
+    let valid_null = write_container(schema, [.Int(1), .Int(2)], ContainerOptions { codec: .Null, block_size: 2 })?
+    let bad_sync = valid_null.clone()
+    let last = bad_sync.len() - 1
+    bad_sync[last] = bad_sync[last] ^ 0xffu8
+    assert (try read_container(bad_sync)) is .Err(Error { kind: .SyncMarkerMismatch, .. })
+
+    // Truncated block sync marker
+    assert (try read_container(valid_null.view_of()[0..valid_null.len() - 5])) is .Err(Error { kind: .UnexpectedEof, .. })
+
+    // Corrupted Snappy CRC-32 trailer (just before the trailing 16-byte sync marker)
+    let valid_snappy = write_container(schema, [.Int(10), .Int(20)], ContainerOptions { codec: .Snappy, block_size: 2 })?
+    let bad_crc = valid_snappy.clone()
+    let crc_byte = bad_crc.len() - 17 // last byte of the 4-byte CRC-32 before 16-byte sync
+    bad_crc[crc_byte] = bad_crc[crc_byte] ^ 0x01u8
+    assert (try read_container(bad_crc)) is .Err(Error { kind: .ChecksumMismatch, .. })
+
+    // Reserved metadata keys rejected by writer
+    let bad_opts = ContainerOptions { metadata: [MetaEntry.from_str("avro.schema", "\"null\"")] }
+    assert (try write_container(schema, [], bad_opts)) is .Err(Error { kind: .InvalidHeader, .. })
+
+    // Limits enforcement on decompressed block size
+    let big_str_schema = parse_schema("\"string\"")?
+    let big_ocf = write_container(
+        big_str_schema,
+        [.String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        ContainerOptions { codec: .Deflate, block_size: 1 },
+    )?
+    let tight = Limits { max_bytes: 8, max_items: 100, max_depth: 16, max_block_count: 100 }
+    assert (try read_container_with(big_ocf, tight)) is .Err(Error { kind: .LimitExceeded, .. })
+}

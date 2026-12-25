@@ -1,0 +1,44 @@
+/// Filesystem helpers for reading and writing Apache Avro Object Container Files.
+///
+/// Requires the `.Fs` capability (`needs { std.sys.Fs }`), keeping the core `avro`
+/// package completely capability-free (`caps: []`).
+namespace avro.io
+
+/// Reads an Apache Avro Object Container File from `path` using [[avro.Limits.default]].
+pub fn read_file(path: str) -> avro.ContainerData needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    read_file_with(path, avro.Limits.default())?
+}
+
+/// Reads an Apache Avro Object Container File from `path` enforcing `limits`.
+pub fn read_file_with(path: str, limits: avro.Limits) -> avro.ContainerData needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    avro.read_container_with(bytes.view_of(), limits)?
+}
+
+/// Reads an Apache Avro Object Container File from `path`, resolving every datum from the
+/// file's embedded writer schema into `reader_schema` using [[avro.Limits.default]].
+pub fn read_file_resolved(path: str, reader_schema: avro.Schema) -> avro.ContainerData needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    read_file_resolved_with(path, reader_schema, avro.Limits.default())?
+}
+
+/// Reads an Apache Avro Object Container File from `path` with schema evolution into
+/// `reader_schema`, enforcing `limits`.
+pub fn read_file_resolved_with(
+    path: str,
+    reader_schema: avro.Schema,
+    limits: avro.Limits,
+) -> avro.ContainerData needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    avro.read_container_resolved_with(bytes.view_of(), reader_schema, limits)?
+}
+
+/// Writes `values` to an Apache Avro Object Container File at `path` using `schema` and `options`.
+pub fn write_file(
+    path: str,
+    schema: avro.Schema,
+    values: Vec<avro.Value>,
+    options: avro.ContainerOptions,
+) -> () needs { std.sys.Fs } fails { avro.Error, std.sys.IoError } {
+    let bytes = avro.write_container(schema, values, options)?
+    std.sys.Fs.write(path, bytes)?
+}

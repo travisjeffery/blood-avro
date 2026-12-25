@@ -1,0 +1,13 @@
+/// `avro.examples`: runnable examples exercising `avro` and `avro.io`.
+Package {
+    name: "avro.examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "avro.examples.main"
+    caps: [.Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "avro", caps: [] }
+        Dep { name: "avro.io", caps: [.Fs] }
+    ]
+}

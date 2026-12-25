@@ -1,0 +1,91 @@
+/// Error types and decoding limits for `avro`.
+namespace avro
+
+/// Default maximum nesting depth for schemas and values.
+pub const DEFAULT_MAX_DEPTH: u64 = 64
+
+/// Default maximum byte length for a single string, bytes datum, or decompressed container block (64 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 67_108_864
+
+/// Default maximum element count for an array, map, or container file.
+pub const DEFAULT_MAX_ITEMS: u64 = 1_048_576
+
+/// Default maximum objects allowed in a single container block.
+pub const DEFAULT_MAX_BLOCK_COUNT: u64 = 1_048_576
+
+/// Machine-readable category of an Avro failure.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    // Schema parsing and validation errors
+    InvalidJson
+    InvalidSchema
+    UnknownType
+    DuplicateType
+    DuplicateField
+    DuplicateSymbol
+    InvalidName
+    InvalidDefault
+    InvalidUnion
+    InvalidLogicalType
+    // Binary encoding and decoding errors
+    UnexpectedEof
+    InvalidVarint
+    InvalidBool
+    InvalidUtf8
+    InvalidUnionIndex
+    InvalidEnumIndex
+    InvalidLength
+    NegativeLength
+    TrailingBytes
+    TypeMismatch
+    FixedSizeMismatch
+    // Schema resolution / evolution errors
+    IncompatibleSchema
+    MissingFieldDefault
+    UnmatchedUnionBranch
+    // Object Container File errors
+    InvalidMagic
+    InvalidHeader
+    MissingSchemaMetadata
+    UnsupportedCodec
+    SyncMarkerMismatch
+    DecompressFailed
+    CompressFailed
+    ChecksumMismatch
+    // Resource / safety bounds
+    LimitExceeded
+    DepthExceeded
+}
+
+/// Typed error returned by all fallible operations in `avro`.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub offset: u64 = 0
+}
+
+/// Constructs an [[Error]] with `kind` and `message` at byte offset `0`.
+pub fn Error.new(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone(), offset: 0 }
+}
+
+/// Constructs an [[Error]] with `kind`, `message`, and byte `offset`.
+pub fn Error.at(kind: ErrorKind, message: str, offset: u64) -> Error {
+    Error { kind, message: message.clone(), offset }
+}
+
+/// Resource bounds enforced by decoders and container readers to reject malformed or
+/// adversarial inputs without exhausting memory or stack.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+    pub max_bytes: u64 = DEFAULT_MAX_BYTES
+    pub max_items: u64 = DEFAULT_MAX_ITEMS
+    pub max_block_count: u64 = DEFAULT_MAX_BLOCK_COUNT
+}
+
+/// Returns the default [[Limits]].
+pub fn Limits.default() -> Limits {
+    Limits {}
+}

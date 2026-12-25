@@ -1,0 +1,580 @@
+/// Apache Avro schema resolution / evolution: decoding data written under a `writer`
+/// schema into values conforming to a `reader` schema, plus static compatibility checking.
+namespace avro
+
+/// Decodes one complete Avro binary datum written with `writer` into a [[Value]] matching
+/// `reader`, applying all Avro schema resolution rules (promotions, field reordering,
+/// defaults, ignoring extra writer fields, union matching, and aliases).
+pub fn decode_resolved(writer: Schema, reader: Schema, data: [u8]) -> Value fails { Error } {
+    decode_resolved_with(writer, reader, data, Limits.default())?
+}
+
+/// Decodes one complete Avro binary datum with schema resolution enforcing `limits`,
+/// rejecting trailing unread bytes.
+pub fn decode_resolved_with(writer: Schema, reader: Schema, data: [u8], limits: Limits) -> Value fails { Error } {
+    let pos: u64 = 0
+    let val = decode_resolved_prefix(writer, reader, data, mut pos, limits)?
+    if pos != data.len() {
+        fail Error.at(.TrailingBytes, "trailing bytes after resolved datum", pos)
+    }
+    val
+}
+
+/// Decodes one Avro binary datum with schema resolution starting at `data[pos]`,
+/// advancing `pos` past the datum.
+pub fn decode_resolved_prefix(
+    writer: Schema,
+    reader: Schema,
+    data: [u8],
+    mut pos: u64,
+    limits: Limits,
+) -> Value fails { Error } {
+    resolve_decode_node(writer, writer.root, reader, reader.root, data, mut pos, limits, 0)?
+}
+
+/// Checks whether `reader` is statically compatible with every possible datum written by
+/// `writer` per the Apache Avro schema resolution rules.
+///
+/// Fails with a typed [[Error]] (`IncompatibleSchema`, `MissingFieldDefault`, or
+/// `UnmatchedUnionBranch`) if any branch, field, enum symbol, or type cannot be resolved.
+pub fn check_compatibility(writer: Schema, reader: Schema) -> () fails { Error } {
+    let visited: Set<str> = Set.new()
+    check_compat_node(writer, writer.root, reader, reader.root, mut visited, 0)?
+}
+
+/// Returns `true` if `reader` is statically compatible with `writer` (see [[check_compatibility]]).
+pub fn can_read(writer: Schema, reader: Schema) -> bool {
+    try {
+        check_compatibility(writer, reader)?
+        true
+    } catch {
+        Error { .. } => false,
+    }
+}
+
+/// Returns `true` if `writer_name` matches `reader_name` or any fullname in `reader_aliases`.
+priv fn names_match(writer_name: str, reader_name: str, reader_aliases: Vec<str>) -> bool {
+    if writer_name == reader_name { return true }
+    for i in 0..reader_aliases.len() {
+        if reader_aliases[i] == writer_name { return true }
+    }
+    false
+}
+
+/// Returns `true` if a writer field named `w_name` matches a reader field `rf` by name or alias.
+priv fn field_matches(w_name: str, rf: Field) -> bool {
+    if rf.name == w_name { return true }
+    for i in 0..rf.aliases.len() {
+        if rf.aliases[i] == w_name { return true }
+    }
+    false
+}
+
+/// Checks whether a non-union writer node and a reader union branch are an exact type/name match.
+priv fn branch_exact_match(writer: Schema, w_node: SchemaNode, reader: Schema, r_node: SchemaNode) -> bool {
+    match w_node {
+        .Logical { inner, .. } => return branch_exact_match(writer, inner.view(), reader, r_node),
+        .Ref(name) => {
+            let .Some(def) = writer.named.get_view(name) else { return false }
+            return branch_exact_match(writer, def, reader, r_node)
+        },
+        _ => {},
+    }
+    match r_node {
+        .Logical { inner, .. } => return branch_exact_match(writer, w_node, reader, inner.view()),
+        .Ref(name) => {
+            let .Some(def) = reader.named.get_view(name) else { return false }
+            return branch_exact_match(writer, w_node, reader, def)
+        },
+        _ => {},
+    }
+    match w_node {
+        .Null => r_node is .Null,
+        .Boolean => r_node is .Boolean,
+        .Int => r_node is .Int,
+        .Long => r_node is .Long,
+        .Float => r_node is .Float,
+        .Double => r_node is .Double,
+        .Bytes => r_node is .Bytes,
+        .String => r_node is .String,
+        .Array(_) => r_node is .Array(_),
+        .Map(_) => r_node is .Map(_),
+        .Record(wr) => if r_node is .Record(rr) { names_match(wr.name, rr.name, rr.aliases) } else { false },
+        .Enum(we) => if r_node is .Enum(re) { names_match(we.name, re.name, re.aliases) } else { false },
+        .Fixed(wf) => if r_node is .Fixed(rf) { names_match(wf.name, rf.name, rf.aliases) && wf.size == rf.size } else { false },
+        _ => false,
+    }
+}
+
+/// Checks whether a non-union writer node can be promoted to a reader union branch per the Avro spec.
+priv fn branch_promotable_match(writer: Schema, w_node: SchemaNode, reader: Schema, r_node: SchemaNode) -> bool {
+    match w_node {
+        .Logical { inner, .. } => return branch_promotable_match(writer, inner.view(), reader, r_node),
+        .Ref(name) => {
+            let .Some(def) = writer.named.get_view(name) else { return false }
+            return branch_promotable_match(writer, def, reader, r_node)
+        },
+        _ => {},
+    }
+    match r_node {
+        .Logical { inner, .. } => return branch_promotable_match(writer, w_node, reader, inner.view()),
+        .Ref(name) => {
+            let .Some(def) = reader.named.get_view(name) else { return false }
+            return branch_promotable_match(writer, w_node, reader, def)
+        },
+        _ => {},
+    }
+    match w_node {
+        .Int => r_node is .Long || r_node is .Float || r_node is .Double,
+        .Long => r_node is .Float || r_node is .Double,
+        .Float => r_node is .Double,
+        .String => r_node is .Bytes,
+        .Bytes => r_node is .String,
+        _ => false,
+    }
+}
+
+/// Selects the best matching branch index in `r_branches` for non-union `w_node`:
+/// exact structural/name match first, then first Avro-spec promotion match.
+priv fn match_reader_union_branch(
+    writer: Schema,
+    w_node: SchemaNode,
+    reader: Schema,
+    r_branches: Vec<SchemaNode>,
+) -> Option<u64> {
+    for i in 0..r_branches.len() {
+        if branch_exact_match(writer, w_node, reader, r_branches[i]) {
+            return .Some(i)
+        }
+    }
+    for i in 0..r_branches.len() {
+        if branch_promotable_match(writer, w_node, reader, r_branches[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_decode_node(
+    writer: Schema,
+    w_node: SchemaNode,
+    reader: Schema,
+    r_node: SchemaNode,
+    data: [u8],
+    mut pos: u64,
+    limits: Limits,
+    depth: u64,
+) -> Value fails { Error } {
+    if depth > limits.max_depth {
+        fail Error.at(.DepthExceeded, "schema resolution depth exceeds limit", pos)
+    }
+    // Unwrap Logical and Ref on writer first.
+    match w_node {
+        .Logical { inner, .. } => {
+            return resolve_decode_node(writer, inner.view(), reader, r_node, data, mut pos, limits, depth + 1)?
+        },
+        .Ref(name) => {
+            let .Some(def) = writer.named.get_view(name) else {
+                fail Error.at(.UnknownType, "unknown writer type '$name'", pos)
+            }
+            return resolve_decode_node(writer, def, reader, r_node, data, mut pos, limits, depth + 1)?
+        },
+        _ => {},
+    }
+    // Unwrap Logical and Ref on reader next.
+    match r_node {
+        .Logical { inner, .. } => {
+            return resolve_decode_node(writer, w_node, reader, inner.view(), data, mut pos, limits, depth + 1)?
+        },
+        .Ref(name) => {
+            let .Some(def) = reader.named.get_view(name) else {
+                fail Error.at(.UnknownType, "unknown reader type '$name'", pos)
+            }
+            return resolve_decode_node(writer, w_node, reader, def, data, mut pos, limits, depth + 1)?
+        },
+        _ => {},
+    }
+    // Rule 1: Writer is a union -> read writer branch index, then resolve selected branch against reader.
+    if w_node is .Union(w_branches) {
+        let start = pos
+        let idx_i = decode_varint_i64(data, mut pos)?
+        if idx_i < 0 || idx_i.to_u64() >= w_branches.len() {
+            fail Error.at(.InvalidUnionIndex, "writer union index $idx_i out of bounds", start)
+        }
+        return resolve_decode_node(writer, w_branches[idx_i.to_u64()], reader, r_node, data, mut pos, limits, depth + 1)?
+    }
+    // Rule 2: Reader is a union (writer is not) -> find matching branch and wrap in Value.Union.
+    if r_node is .Union(r_branches) {
+        let .Some(r_idx) = match_reader_union_branch(writer, w_node, reader, r_branches) else {
+            fail Error.at(.UnmatchedUnionBranch, "no branch in reader union matches writer schema", pos)
+        }
+        let inner_val = resolve_decode_node(writer, w_node, reader, r_branches[r_idx], data, mut pos, limits, depth + 1)?
+        return .Union { index: r_idx.to_u32(), value: Box.new(move inner_val) }
+    }
+    // Rule 3: Both non-union schemas.
+    match w_node {
+        .Null => {
+            if r_node is .Null { return .Null }
+            fail Error.at(.IncompatibleSchema, "cannot resolve writer null to reader ${std.text.show(r_node)}", pos)
+        },
+        .Boolean => {
+            if !(r_node is .Boolean) {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer boolean to reader ${std.text.show(r_node)}", pos)
+            }
+            decode_node(writer, .Boolean, data, mut pos, limits, depth + 1)?
+        },
+        .Int => {
+            let v = decode_varint_i32(data, mut pos)?
+            match r_node {
+                .Int => .Int(v),
+                .Long => .Long(v.to_i64()),
+                .Float => .Float(v.to_f32()),
+                .Double => .Double(v.to_f64()),
+                _ => fail Error.at(.IncompatibleSchema, "cannot resolve writer int to reader ${std.text.show(r_node)}", pos),
+            }
+        },
+        .Long => {
+            let v = decode_varint_i64(data, mut pos)?
+            match r_node {
+                .Long => .Long(v),
+                .Float => .Float(v.to_f32()),
+                .Double => .Double(v.to_f64()),
+                _ => fail Error.at(.IncompatibleSchema, "cannot resolve writer long to reader ${std.text.show(r_node)}", pos),
+            }
+        },
+        .Float => {
+            let v = decode_f32_le(data, mut pos)?
+            match r_node {
+                .Float => .Float(v),
+                .Double => .Double(v.to_f64()),
+                _ => fail Error.at(.IncompatibleSchema, "cannot resolve writer float to reader ${std.text.show(r_node)}", pos),
+            }
+        },
+        .Double => {
+            if !(r_node is .Double) {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer double to reader ${std.text.show(r_node)}", pos)
+            }
+            .Double(decode_f64_le(data, mut pos)?)
+        },
+        .Bytes => {
+            match r_node {
+                .Bytes => .Bytes(decode_raw_bytes(data, mut pos, limits)?),
+                .String => .String(decode_utf8_string(data, mut pos, limits)?),
+                _ => fail Error.at(.IncompatibleSchema, "cannot resolve writer bytes to reader ${std.text.show(r_node)}", pos),
+            }
+        },
+        .String => {
+            match r_node {
+                .String => .String(decode_utf8_string(data, mut pos, limits)?),
+                .Bytes => {
+                    let s = decode_utf8_string(data, mut pos, limits)?
+                    .Bytes(std.bytes.of_str(s))
+                },
+                _ => fail Error.at(.IncompatibleSchema, "cannot resolve writer string to reader ${std.text.show(r_node)}", pos),
+            }
+        },
+        .Fixed(wf) => {
+            let .Fixed(rf) = r_node else {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer fixed '${wf.name}' to non-fixed reader", pos)
+            }
+            if !names_match(wf.name, rf.name, rf.aliases) {
+                fail Error.at(.IncompatibleSchema, "fixed name mismatch: writer '${wf.name}' vs reader '${rf.name}'", pos)
+            }
+            if wf.size != rf.size {
+                fail Error.at(.IncompatibleSchema, "fixed size mismatch: writer ${wf.size} vs reader ${rf.size}", pos)
+            }
+            decode_node(writer, w_node, data, mut pos, limits, depth + 1)?
+        },
+        .Enum(we) => {
+            let .Enum(re) = r_node else {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer enum '${we.name}' to non-enum reader", pos)
+            }
+            if !names_match(we.name, re.name, re.aliases) {
+                fail Error.at(.IncompatibleSchema, "enum name mismatch: writer '${we.name}' vs reader '${re.name}'", pos)
+            }
+            let start = pos
+            let w_idx_i = decode_varint_i32(data, mut pos)?
+            if w_idx_i < 0 || w_idx_i.to_u64() >= we.symbols.len() {
+                fail Error.at(.InvalidEnumIndex, "writer enum index $w_idx_i out of bounds", start)
+            }
+            let sym = we.symbols[w_idx_i.to_u64()]
+            for i in 0..re.symbols.len() {
+                if re.symbols[i] == sym {
+                    return .Enum { index: i.to_u32(), symbol: sym.clone() }
+                }
+            }
+            if re.default is .Some(def_sym) {
+                for i in 0..re.symbols.len() {
+                    if re.symbols[i] == def_sym {
+                        return .Enum { index: i.to_u32(), symbol: def_sym.clone() }
+                    }
+                }
+            }
+            fail Error.at(.IncompatibleSchema, "writer enum symbol '$sym' not found in reader enum '${re.name}'", start)
+        },
+        .Array(wi) => {
+            let .Array(ri) = r_node else {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer array to non-array reader", pos)
+            }
+            let items: Vec<Value> = []
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, items.len(), limits)?
+                if count == 0 { break }
+                match block_end {
+                    .Some(end_off) => {
+                        let sub = data[0..end_off]
+                        for _ in 0..count {
+                            let item = resolve_decode_node(writer, wi.view(), reader, ri.view(), sub, mut pos, limits, depth + 1)?
+                            items.push(move item)
+                        }
+                        if pos != end_off {
+                            fail Error.at(.InvalidLength, "array block byte size mismatch", pos)
+                        }
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            let item = resolve_decode_node(writer, wi.view(), reader, ri.view(), data, mut pos, limits, depth + 1)?
+                            items.push(move item)
+                        }
+                    },
+                }
+            }
+            .Array(items)
+        },
+        .Map(wv) => {
+            let .Map(rv) = r_node else {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer map to non-map reader", pos)
+            }
+            let entries: Vec<MapEntry> = []
+            loop {
+                let (count, block_end) = decode_block_header(data, mut pos, entries.len(), limits)?
+                if count == 0 { break }
+                match block_end {
+                    .Some(end_off) => {
+                        let sub = data[0..end_off]
+                        for _ in 0..count {
+                            let k = decode_utf8_string(sub, mut pos, limits)?
+                            let v = resolve_decode_node(writer, wv.view(), reader, rv.view(), sub, mut pos, limits, depth + 1)?
+                            entries.push(MapEntry { key: move k, value: move v })
+                        }
+                        if pos != end_off {
+                            fail Error.at(.InvalidLength, "map block byte size mismatch", pos)
+                        }
+                    },
+                    .None => {
+                        for _ in 0..count {
+                            let k = decode_utf8_string(data, mut pos, limits)?
+                            let v = resolve_decode_node(writer, wv.view(), reader, rv.view(), data, mut pos, limits, depth + 1)?
+                            entries.push(MapEntry { key: move k, value: move v })
+                        }
+                    },
+                }
+            }
+            .Map(entries)
+        },
+        .Record(wr) => {
+            let .Record(rr) = r_node else {
+                fail Error.at(.IncompatibleSchema, "cannot resolve writer record '${wr.name}' to non-record reader", pos)
+            }
+            if !names_match(wr.name, rr.name, rr.aliases) {
+                fail Error.at(.IncompatibleSchema, "record name mismatch: writer '${wr.name}' vs reader '${rr.name}'", pos)
+            }
+            let r_count = rr.fields.len()
+            let slots: Vec<Option<Value>> = Vec.with_capacity(r_count)
+            for _ in 0..r_count {
+                slots.push(.None)
+            }
+            for wi in 0..wr.fields.len() {
+                let wf = wr.fields[wi]
+                // Find matching reader field (exact name preferred over alias).
+                let matched_idx: u64 = r_count
+                for ri in 0..r_count {
+                    if rr.fields[ri].name == wf.name {
+                        matched_idx = ri
+                        break
+                    }
+                }
+                if matched_idx == r_count {
+                    for ri in 0..r_count {
+                        if field_matches(wf.name, rr.fields[ri]) {
+                            matched_idx = ri
+                            break
+                        }
+                    }
+                }
+                if matched_idx < r_count {
+                    let val = resolve_decode_node(
+                        writer, wf.schema, reader, rr.fields[matched_idx].schema, data, mut pos, limits, depth + 1,
+                    )?
+                    let _ = std.mem.replace<Option<Value>>(mut slots[matched_idx], .Some(move val))
+                } else {
+                    // Extra writer field: skip without allocating.
+                    skip_node(writer, wf.schema, data, mut pos, limits, depth + 1)?
+                }
+            }
+            let out_fields: Vec<RecordField> = Vec.with_capacity(r_count)
+            for ri in 0..r_count {
+                let rf = rr.fields[ri]
+                let slot = std.mem.replace<Option<Value>>(mut slots[ri], .None)
+                match move slot {
+                    .Some(v) => out_fields.push(RecordField { name: rf.name.clone(), value: move v }),
+                    .None => match rf.default {
+                        .Some(def_val) => out_fields.push(RecordField { name: rf.name.clone(), value: def_val.clone() }),
+                        .None => fail Error.at(
+                            .MissingFieldDefault,
+                            "reader field '${rf.name}' in record '${rr.name}' has no match in writer and no default",
+                            pos,
+                        ),
+                    },
+                }
+            }
+            .Record(out_fields)
+        },
+        _ => fail Error.at(.IncompatibleSchema, "incompatible schemas", pos),
+    }
+}
+
+/// Static schema compatibility checker with cycle detection for recursive records.
+priv fn check_compat_node(
+    writer: Schema,
+    w_node: SchemaNode,
+    reader: Schema,
+    r_node: SchemaNode,
+    mut visited: Set<str>,
+    depth: u64,
+) -> () fails { Error } {
+    if depth > 256 {
+        fail Error.new(.DepthExceeded, "schema compatibility check depth exceeded")
+    }
+    match w_node {
+        .Logical { inner, .. } => {
+            check_compat_node(writer, inner.view(), reader, r_node, mut visited, depth + 1)?
+            return
+        },
+        .Ref(name) => {
+            let .Some(def) = writer.named.get_view(name) else {
+                fail Error.new(.UnknownType, "unknown writer type '$name'")
+            }
+            check_compat_node(writer, def, reader, r_node, mut visited, depth + 1)?
+            return
+        },
+        _ => {},
+    }
+    match r_node {
+        .Logical { inner, .. } => {
+            check_compat_node(writer, w_node, reader, inner.view(), mut visited, depth + 1)?
+            return
+        },
+        .Ref(name) => {
+            let .Some(def) = reader.named.get_view(name) else {
+                fail Error.new(.UnknownType, "unknown reader type '$name'")
+            }
+            check_compat_node(writer, w_node, reader, def, mut visited, depth + 1)?
+            return
+        },
+        _ => {},
+    }
+    if w_node is .Union(w_branches) {
+        for i in 0..w_branches.len() {
+            check_compat_node(writer, w_branches[i], reader, r_node, mut visited, depth + 1)?
+        }
+        return
+    }
+    if r_node is .Union(r_branches) {
+        let .Some(r_idx) = match_reader_union_branch(writer, w_node, reader, r_branches) else {
+            fail Error.new(.UnmatchedUnionBranch, "no branch in reader union matches writer schema")
+        }
+        check_compat_node(writer, w_node, reader, r_branches[r_idx], mut visited, depth + 1)?
+        return
+    }
+    match w_node {
+        .Null => if !(r_node is .Null) { fail Error.new(.IncompatibleSchema, "null incompatible with reader") },
+        .Boolean => if !(r_node is .Boolean) { fail Error.new(.IncompatibleSchema, "boolean incompatible with reader") },
+        .Int => if !(r_node is .Int || r_node is .Long || r_node is .Float || r_node is .Double) {
+            fail Error.new(.IncompatibleSchema, "int incompatible with reader")
+        },
+        .Long => if !(r_node is .Long || r_node is .Float || r_node is .Double) {
+            fail Error.new(.IncompatibleSchema, "long incompatible with reader")
+        },
+        .Float => if !(r_node is .Float || r_node is .Double) {
+            fail Error.new(.IncompatibleSchema, "float incompatible with reader")
+        },
+        .Double => if !(r_node is .Double) {
+            fail Error.new(.IncompatibleSchema, "double incompatible with reader")
+        },
+        .Bytes => if !(r_node is .Bytes || r_node is .String) {
+            fail Error.new(.IncompatibleSchema, "bytes incompatible with reader")
+        },
+        .String => if !(r_node is .String || r_node is .Bytes) {
+            fail Error.new(.IncompatibleSchema, "string incompatible with reader")
+        },
+        .Fixed(wf) => {
+            let .Fixed(rf) = r_node else { fail Error.new(.IncompatibleSchema, "fixed incompatible with non-fixed") }
+            if !names_match(wf.name, rf.name, rf.aliases) || wf.size != rf.size {
+                fail Error.new(.IncompatibleSchema, "fixed '${wf.name}' incompatible with '${rf.name}'")
+            }
+        },
+        .Enum(we) => {
+            let .Enum(re) = r_node else { fail Error.new(.IncompatibleSchema, "enum incompatible with non-enum") }
+            if !names_match(we.name, re.name, re.aliases) {
+                fail Error.new(.IncompatibleSchema, "enum '${we.name}' incompatible with '${re.name}'")
+            }
+            if re.default is .None {
+                for wi in 0..we.symbols.len() {
+                    let sym = we.symbols[wi]
+                    let found = for ri in 0..re.symbols.len() {
+                        if re.symbols[ri] == sym { break true }
+                    } else {
+                        false
+                    }
+                    if !found {
+                        fail Error.new(.IncompatibleSchema, "writer enum symbol '$sym' missing in reader '${re.name}' with no default")
+                    }
+                }
+            }
+        },
+        .Array(wi) => {
+            let .Array(ri) = r_node else { fail Error.new(.IncompatibleSchema, "array incompatible with non-array") }
+            check_compat_node(writer, wi.view(), reader, ri.view(), mut visited, depth + 1)?
+        },
+        .Map(wv) => {
+            let .Map(rv) = r_node else { fail Error.new(.IncompatibleSchema, "map incompatible with non-map") }
+            check_compat_node(writer, wv.view(), reader, rv.view(), mut visited, depth + 1)?
+        },
+        .Record(wr) => {
+            let .Record(rr) = r_node else { fail Error.new(.IncompatibleSchema, "record incompatible with non-record") }
+            if !names_match(wr.name, rr.name, rr.aliases) {
+                fail Error.new(.IncompatibleSchema, "record '${wr.name}' incompatible with '${rr.name}'")
+            }
+            let pair_key = "${wr.name}=>${rr.name}"
+            if !visited.insert(move pair_key) {
+                // Already checked or currently verifying this recursive record pair.
+                return
+            }
+            for ri in 0..rr.fields.len() {
+                let rf = rr.fields[ri]
+                let w_idx: u64 = wr.fields.len()
+                for wi in 0..wr.fields.len() {
+                    if wr.fields[wi].name == rf.name {
+                        w_idx = wi
+                        break
+                    }
+                }
+                if w_idx == wr.fields.len() {
+                    for wi in 0..wr.fields.len() {
+                        if field_matches(wr.fields[wi].name, rf) {
+                            w_idx = wi
+                            break
+                        }
+                    }
+                }
+                if w_idx < wr.fields.len() {
+                    check_compat_node(writer, wr.fields[w_idx].schema, reader, rf.schema, mut visited, depth + 1)?
+                } else if rf.default is .None {
+                    fail Error.new(.MissingFieldDefault, "reader field '${rf.name}' in '${rr.name}' lacks default")
+                }
+            }
+        },
+        _ => fail Error.new(.IncompatibleSchema, "incompatible schemas"),
+    }
+}

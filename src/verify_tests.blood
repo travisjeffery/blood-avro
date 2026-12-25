@@ -1,0 +1,219 @@
+/// Property-based verification tests powered by `pkg/verify` and `std.Tape`:
+/// - zig-zag varint invertibility over arbitrary `i32` / `i64`
+/// - binary encode/decode round-trip for arbitrary complex Avro values
+/// - binary & container decoders never trap on arbitrary byte sequences
+/// - schema resolution of a schema with itself is identity
+/// - multi-block container file round-trip across codecs (`null`, `deflate`, `snappy`)
+namespace avro
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n = t.uint_span(0, max_len)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(t.uint_span(0, 255).to_u8())
+    }
+    out
+}
+
+priv fn draw_fixed_bytes(mut t: std.Tape, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for _ in 0..size {
+        out.push(t.uint_span(0, 255).to_u8())
+    }
+    out
+}
+
+priv fn complex_prop_schema() -> Schema fails { Error } {
+    parse_schema(r#"{
+        "type": "record",
+        "name": "PropRecord",
+        "namespace": "verify.avro",
+        "fields": [
+            {"name": "flag", "type": "boolean"},
+            {"name": "i", "type": "int"},
+            {"name": "l", "type": "long"},
+            {"name": "f", "type": "float"},
+            {"name": "d", "type": "double"},
+            {"name": "raw", "type": "bytes"},
+            {"name": "text", "type": "string"},
+            {"name": "color", "type": {"type": "enum", "name": "Shade", "symbols": ["LIGHT", "MID", "DARK"]}},
+            {"name": "tag4", "type": {"type": "fixed", "name": "Tag4", "size": 4}},
+            {"name": "nums", "type": {"type": "array", "items": "int"}},
+            {"name": "props", "type": {"type": "map", "values": "long"}},
+            {"name": "choice", "type": ["null", "string", "long"]}
+        ]
+    }"#)?
+}
+
+priv fn draw_prop_record(mut t: std.Tape) -> Value {
+    let flag = t.bool()
+    let i_val: i32 = t.draw<i32>()
+    let l_val: i64 = t.draw<i64>()
+    let f_val: f32 = std.f32.from_bits(t.draw<u32>())
+    let d_val: f64 = std.f64.from_bits(t.draw<u64>())
+    let raw = t.bytes(16)
+    let text = t.utf8(16)
+    let e_idx = t.pick(3)
+    let sym: str = if e_idx == 0 { "LIGHT" } else if e_idx == 1 { "MID" } else { "DARK" }
+    let tag4 = draw_fixed_bytes(mut t, 4)
+
+    let arr_len = t.uint_span(0, 6)
+    let nums: Vec<Value> = Vec.with_capacity(arr_len)
+    for _ in 0..arr_len {
+        nums.push(.Int(t.draw<i32>()))
+    }
+
+    let map_len = t.uint_span(0, 5)
+    let props: Vec<MapEntry> = Vec.with_capacity(map_len)
+    for k_idx in 0..map_len {
+        let k = "k${k_idx}_${t.ascii(4)}"
+        props.push(MapEntry { key: move k, value: .Long(t.draw<i64>()) })
+    }
+
+    let u_branch = t.pick(3)
+    let choice: Value = if u_branch == 0 {
+        Value.union_branch(0, .Null)
+    } else if u_branch == 1 {
+        Value.union_branch(1, .String(t.utf8(12)))
+    } else {
+        Value.union_branch(2, .Long(t.draw<i64>()))
+    }
+
+    .Record([
+        RecordField.new("flag", .Boolean(flag)),
+        RecordField.new("i", .Int(i_val)),
+        RecordField.new("l", .Long(l_val)),
+        RecordField.new("f", .Float(f_val)),
+        RecordField.new("d", .Double(d_val)),
+        RecordField.new("raw", .Bytes(raw)),
+        RecordField.new("text", .String(text)),
+        RecordField.new("color", .Enum { index: e_idx.to_u32(), symbol: sym }),
+        RecordField.new("tag4", .Fixed(tag4)),
+        RecordField.new("nums", .Array(nums)),
+        RecordField.new("props", .Map(props)),
+        RecordField.new("choice", move choice),
+    ])
+}
+
+test "verify: zig-zag varints round-trip for arbitrary i32 and i64" {
+    verify.property(.{ seed: 101, trials: 400, name: "avro_varint_roundtrip" }) { mut t =>
+        let n32: i32 = t.draw<i32>()
+        let n64: i64 = t.draw<i64>()
+        if zigzag_decode_u32(zigzag_encode_i32(n32)) != n32 { return false }
+        if zigzag_decode_u64(zigzag_encode_i64(n64)) != n64 { return false }
+
+        let b32: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_varint_i32(n32, mut b32)
+        let p32: u64 = 0
+        let dec32 = try { decode_varint_i32(b32.view_of(), mut p32)? } catch { Error { .. } => return false }
+        if dec32 != n32 || p32 != b32.len() { return false }
+
+        let b64: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_varint_i64(n64, mut b64)
+        let p64: u64 = 0
+        let dec64 = try { decode_varint_i64(b64.view_of(), mut p64)? } catch { Error { .. } => return false }
+        dec64 == n64 && p64 == b64.len()
+    }
+}
+
+test "verify: binary encode/decode round-trip for arbitrary complex values" {
+    let schema = complex_prop_schema()?
+    verify.property(.{ seed: 202, trials: 250, name: "avro_binary_roundtrip" }) { mut t =>
+        let val = draw_prop_record(mut t)
+        let use_sizes = t.bool()
+        let wire = try {
+            encode_with(schema, val, EncodeOptions { use_block_sizes: use_sizes })?
+        } catch {
+            Error { .. } => return false,
+        }
+        let back = try { decode(schema, wire)? } catch {
+            Error { .. } => return false,
+        }
+        if !(back == val) { return false }
+        // Verify skip_datum lands on exact end of wire bytes
+        let pos: u64 = 0
+        let skip_ok = try {
+            skip_datum(schema, wire, mut pos, Limits.default())?
+            pos == wire.len()
+        } catch {
+            Error { .. } => false,
+        }
+        skip_ok
+    }
+}
+
+test "verify: binary decoder never traps on arbitrary byte sequences" {
+    let s_rec = complex_prop_schema()?
+    let s_arr = parse_schema(r#"{"type": "array", "items": ["null", "string", "long"]}"#)?
+    let s_map = parse_schema(r#"{"type": "map", "values": {"type": "array", "items": "bytes"}}"#)?
+    let tight = Limits { max_depth: 16, max_bytes: 1024, max_items: 128, max_block_count: 128 }
+
+    verify.property(.{ seed: 303, trials: 400, name: "avro_decoder_no_trap" }) { mut t =>
+        let raw = draw_bytes(mut t, 64)
+        let which = t.pick(3)
+        let res = if which == 0 {
+            try decode_with(s_rec, raw, tight)
+        } else if which == 1 {
+            try decode_with(s_arr, raw, tight)
+        } else {
+            try decode_with(s_map, raw, tight)
+        }
+        // Must terminate cleanly with either Ok or typed Error (never trap)
+        res.is_ok() || res.is_err()
+    }
+}
+
+test "verify: container decoder never traps on arbitrary or magic-prefixed bytes" {
+    let tight = Limits { max_depth: 16, max_bytes: 2048, max_items: 128, max_block_count: 128 }
+    verify.property(.{ seed: 404, trials: 300, name: "avro_container_no_trap" }) { mut t =>
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if t.bool() {
+            buf.push_bytes(CONTAINER_MAGIC)
+        }
+        let body = draw_bytes(mut t, 64)
+        buf.push_bytes(body)
+        let res = try read_container_with(buf.view_of(), tight)
+        res.is_ok() || res.is_err()
+    }
+}
+
+test "verify: schema resolution of a schema with itself is identity" {
+    let schema = complex_prop_schema()?
+    assert can_read(schema, schema)
+
+    verify.property(.{ seed: 505, trials: 250, name: "avro_self_resolution_identity" }) { mut t =>
+        let val = draw_prop_record(mut t)
+        let wire = try { encode(schema, val)? } catch { Error { .. } => return false }
+        let resolved = try { decode_resolved(schema, schema, wire)? } catch { Error { .. } => return false }
+        resolved == val
+    }
+}
+
+test "verify: container multi-block round-trip across arbitrary codecs and block sizes" {
+    let schema = complex_prop_schema()?
+    verify.property(.{ seed: 606, trials: 100, name: "avro_container_roundtrip" }) { mut t =>
+        let count = t.uint_span(0, 6)
+        let vals: Vec<Value> = Vec.with_capacity(count)
+        for _ in 0..count {
+            vals.push(draw_prop_record(mut t))
+        }
+        let c_pick = t.pick(3)
+        let codec: Codec = if c_pick == 0 { .Null } else if c_pick == 1 { .Deflate } else { .Snappy }
+        let block_size = t.uint_span(1, 4)
+        let ocf = try {
+            write_container(schema, vals, ContainerOptions { codec, block_size })?
+        } catch {
+            Error { .. } => return false,
+        }
+        let got = try { read_container(ocf)? } catch {
+            Error { .. } => return false,
+        }
+        if got.header.codec != codec || got.values.len() != vals.len() {
+            return false
+        }
+        for i in 0..vals.len() {
+            if !(got.values[i] == vals[i]) { return false }
+        }
+        true
+    }
+}

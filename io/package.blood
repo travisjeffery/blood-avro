@@ -1,0 +1,12 @@
+/// `avro.io`: filesystem helpers for reading and writing Apache Avro Object
+/// Container Files (`needs { std.sys.Fs }`).
+Package {
+    name: "avro.io"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "avro", caps: [] }
+    ]
+}

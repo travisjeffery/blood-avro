@@ -1,0 +1,36 @@
+/// Tests verifying every runnable example in `avro.examples` compiles and produces exact results.
+namespace avro.examples
+
+test "schema and fingerprint example matches expected PCF" {
+    let info = example_schema_and_fingerprint()?
+    assert info.starts_with(r#"pcf={"name":"example.avro.User","type":"record","fields":[{"name":"name","type":"string"},{"name":"favorite_number","type":["int","null"]}]}"#)
+}
+
+test "binary roundtrip example preserves all fields" {
+    let got = example_binary_roundtrip()?
+    assert got.field_view("id") is .Some(.Long(42))
+    assert got.field_view("tags") is .Some(.Array(items)) && items.len() == 2
+}
+
+test "schema evolution example promotes int, renames via alias, skips extra, fills default" {
+    let got = example_schema_evolution()?
+    assert got == avro.Value.Record([
+        avro.RecordField.new("source", .String("unknown")),
+        avro.RecordField.new("total", .Long(100)),
+    ])
+}
+
+test "container memory example round-trips two points with deflate codec" {
+    let data = example_container_memory()?
+    assert data.header.codec == .Deflate
+    assert data.values.len() == 2
+}
+
+test "container file example round-trips two log lines under MemFs" {
+    provide { std.sys.MemFs } {
+        let data = example_file_roundtrip("logs.avro")?
+        assert data.header.codec == .Snappy
+        assert data.values.len() == 2
+        assert data.values[0].field_view("msg") is .Some(.String("started"))
+    }
+}

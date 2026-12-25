@@ -1,0 +1,229 @@
+/// Unit and edge-case tests for Avro binary encoding, spec byte vectors, negative block
+/// counts, skipping, single-object encoding, and malformed/truncated inputs.
+namespace avro
+
+priv fn expect_decode_err(schema: Schema, data: [u8], want: ErrorKind) needs { std.test.Asserts } {
+    let res = try decode(schema, data)
+    match res {
+        .Ok(_) => std.test.fail_msg("expected decode error ${std.text.show(want)}"),
+        .Err(e) => assert e.kind == want,
+    }
+}
+
+test "zig-zag varint encoding matches Apache Avro spec vectors" {
+    let s_int = parse_schema("\"int\"")?
+    assert std.bytes.eq(encode(s_int, .Int(0))?.view_of(), [0x00u8])
+    assert std.bytes.eq(encode(s_int, .Int(-1))?.view_of(), [0x01u8])
+    assert std.bytes.eq(encode(s_int, .Int(1))?.view_of(), [0x02u8])
+    assert std.bytes.eq(encode(s_int, .Int(-2))?.view_of(), [0x03u8])
+    assert std.bytes.eq(encode(s_int, .Int(2))?.view_of(), [0x04u8])
+    assert std.bytes.eq(encode(s_int, .Int(-64))?.view_of(), [0x7fu8])
+    assert std.bytes.eq(encode(s_int, .Int(64))?.view_of(), [0x80u8, 0x01u8])
+    assert std.bytes.eq(encode(s_int, .Int(std.i32.MAX))?.view_of(), [0xfeu8, 0xffu8, 0xffu8, 0xffu8, 0x0fu8])
+    assert std.bytes.eq(encode(s_int, .Int(std.i32.MIN))?.view_of(), [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x0fu8])
+
+    // Round-trip boundary ints and longs
+    let s_long = parse_schema("\"long\"")?
+    let longs: Vec<i64> = [0, -1, 1, -64, 64, -65, 65, -8192, 8192, std.i64.MIN, std.i64.MAX]
+    for i in 0..longs.len() {
+        let v: Value = .Long(longs[i])
+        let wire = encode(s_long, v)?
+        assert decode(s_long, wire)? == v
+    }
+}
+
+test "binary encoding matches official Avro spec examples" {
+    // String "foo" -> 06 66 6f 6f
+    let s_str = parse_schema("\"string\"")?
+    assert std.bytes.eq(encode(s_str, .String("foo"))?.view_of(), [0x06u8, 0x66u8, 0x6fu8, 0x6fu8])
+
+    // Record { a: long = 27, b: string = "foo" } -> 36 06 66 6f 6f
+    let s_rec = parse_schema(r#"{
+        "type": "record",
+        "name": "test",
+        "fields": [
+            {"name": "a", "type": "long"},
+            {"name": "b", "type": "string"}
+        ]
+    }"#)?
+    let rec_val = Value.Record([
+        RecordField.new("a", .Long(27)),
+        RecordField.new("b", .String("foo")),
+    ])
+    let rec_wire = encode(s_rec, rec_val)?
+    assert std.bytes.eq(rec_wire.view_of(), [0x36u8, 0x06u8, 0x66u8, 0x6fu8, 0x6fu8])
+    assert decode(s_rec, rec_wire)? == rec_val
+
+    // Array of longs [3, 27] -> 04 06 36 00
+    let s_arr = parse_schema(r#"{"type": "array", "items": "long"}"#)?
+    let arr_val = Value.Array([.Long(3), .Long(27)])
+    let arr_wire = encode(s_arr, arr_val)?
+    assert std.bytes.eq(arr_wire.view_of(), [0x04u8, 0x06u8, 0x36u8, 0x00u8])
+    assert decode(s_arr, arr_wire)? == arr_val
+
+    // Union ["null", "string"]: null -> [0x00], "a" -> [0x02, 0x02, 0x61]
+    let s_union = parse_schema(r#"["null", "string"]"#)?
+    assert std.bytes.eq(encode(s_union, Value.union_branch(0, .Null))?.view_of(), [0x00u8])
+    assert std.bytes.eq(encode(s_union, Value.union_branch(1, .String("a")))?.view_of(), [0x02u8, 0x02u8, 0x61u8])
+
+    // IEEE 754 little-endian float 1.0 -> 00 00 80 3f
+    let s_f32 = parse_schema("\"float\"")?
+    assert std.bytes.eq(encode(s_f32, .Float(1.0f32))?.view_of(), [0x00u8, 0x00u8, 0x80u8, 0x3fu8])
+    let s_f64 = parse_schema("\"double\"")?
+    assert std.bytes.eq(encode(s_f64, .Double(1.0f64))?.view_of(), [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xf0u8, 0x3fu8])
+}
+
+test "round-trip every Avro type including recursive records and logical duration" {
+    let s = parse_schema(r#"{
+        "type": "record",
+        "name": "AllTypes",
+        "fields": [
+            {"name": "n", "type": "null"},
+            {"name": "b", "type": "boolean"},
+            {"name": "i", "type": "int"},
+            {"name": "l", "type": "long"},
+            {"name": "f", "type": "float"},
+            {"name": "d", "type": "double"},
+            {"name": "bs", "type": "bytes"},
+            {"name": "s", "type": "string"},
+            {"name": "e", "type": {"type": "enum", "name": "Color", "symbols": ["RED", "GREEN", "BLUE"]}},
+            {"name": "fx", "type": {"type": "fixed", "name": "Dur12", "size": 12, "logicalType": "duration"}},
+            {"name": "arr", "type": {"type": "array", "items": "int"}},
+            {"name": "mp", "type": {"type": "map", "values": "string"}},
+            {"name": "u", "type": ["null", "long", "string"]}
+        ]
+    }"#)?
+    let dur = Duration { months: 12, days: 30, millis: 45_678 }
+    let val = Value.Record([
+        RecordField.new("n", .Null),
+        RecordField.new("b", .Boolean(true)),
+        RecordField.new("i", .Int(-123456)),
+        RecordField.new("l", .Long(9_876_543_210)),
+        RecordField.new("f", .Float(-3.5f32)),
+        RecordField.new("d", .Double(2.718281828459045)),
+        RecordField.new("bs", .Bytes([0u8, 1u8, 255u8])),
+        RecordField.new("s", .String("hello 🌍")),
+        RecordField.new("e", .Enum { index: 2, symbol: "BLUE" }),
+        RecordField.new("fx", Value.from_duration(dur)),
+        RecordField.new("arr", .Array([.Int(1), .Int(-2), .Int(3)])),
+        RecordField.new("mp", .Map([MapEntry.new("k1", .String("v1")), MapEntry.new("k2", .String("v2"))])),
+        RecordField.new("u", Value.union_branch(1, .Long(-99))),
+    ])
+
+    let wire = encode(s, val)?
+    let got = decode(s, wire)?
+    assert got == val
+    let .Some(fx_val) = got.field_view("fx") else { std.test.fail_msg("missing fx"); return }
+    assert fx_val.as_duration() == .Some(dur)
+
+    // Also test recursive linked list round-trip
+    let list_s = parse_schema(r#"{
+        "type": "record",
+        "name": "Node",
+        "fields": [
+            {"name": "v", "type": "int"},
+            {"name": "next", "type": ["null", "Node"]}
+        ]
+    }"#)?
+    let tail = Value.Record([
+        RecordField.new("v", .Int(2)),
+        RecordField.new("next", Value.union_branch(0, .Null)),
+    ])
+    let head = Value.Record([
+        RecordField.new("v", .Int(1)),
+        RecordField.new("next", Value.union_branch(1, move tail)),
+    ])
+    let list_wire = encode(list_s, head)?
+    assert decode(list_s, list_wire)? == head
+}
+
+test "arrays and maps with negative block counts, byte sizes, and multi-block streams" {
+    let s_arr = parse_schema(r#"{"type": "array", "items": "long"}"#)?
+    let val = Value.Array([.Long(3), .Long(27), .Long(-1)])
+    let sized_wire = encode_with(s_arr, val, EncodeOptions { use_block_sizes: true })?
+    // First varint must be negative count (-3 -> zigzag 5 -> 0x05)
+    assert sized_wire[0] == 0x05u8
+    assert decode(s_arr, sized_wire)? == val
+
+    // Skip datum uses O(1) negative-block jump and lands at exact end
+    let pos: u64 = 0
+    skip_datum(s_arr, sized_wire, mut pos, Limits.default())?
+    assert pos == sized_wire.len()
+
+    // Multi-block array combining a negative block (-2 items, 2 bytes: [0x06, 0x36]) and a positive block (+1 item: [0x01])
+    let multi: Vec<u8> = [
+        0x03u8, // count = -2
+        0x04u8, // byte_size = 2
+        0x06u8, // 3
+        0x36u8, // 27
+        0x02u8, // count = +1
+        0x01u8, // -1
+        0x00u8, // end of array
+    ]
+    assert decode(s_arr, multi)? == val
+
+    // Map with negative block counts
+    let s_map = parse_schema(r#"{"type": "map", "values": "int"}"#)?
+    let mval = Value.Map([MapEntry.new("a", .Int(10)), MapEntry.new("bb", .Int(-20))])
+    let mwire = encode_with(s_map, mval, EncodeOptions { use_block_sizes: true })?
+    assert mwire[0] == 0x03u8 // count = -2
+    assert decode(s_map, mwire)? == mval
+}
+
+test "single-object encoding round-trip and header validation" {
+    let s = parse_schema(r#"{"type":"record","name":"Ping","fields":[{"name":"seq","type":"int"}]}"#)?
+    let val = Value.Record([RecordField.new("seq", .Int(7))])
+    let framed = single_object_encode(s, val)?
+    let fp = parse_single_object_header(framed)?
+    assert fp == rabin_fingerprint(s)?
+    assert decode(s, framed.view_of()[10..framed.len()])? == val
+
+    let bad = try parse_single_object_header([0x00u8, 0x01u8, 0, 0, 0, 0, 0, 0, 0, 0])
+    assert bad is .Err(Error { kind: .InvalidMagic, .. })
+    let short = try parse_single_object_header([0xc3u8, 0x01u8])
+    assert short is .Err(Error { kind: .UnexpectedEof, .. })
+}
+
+test "corrupt, truncated, and over-limit binary inputs return typed errors" {
+    let s_bool = parse_schema("\"boolean\"")?
+    expect_decode_err(s_bool, [], .UnexpectedEof)
+    expect_decode_err(s_bool, [0x02u8], .InvalidBool)
+    expect_decode_err(s_bool, [0x00u8, 0x00u8], .TrailingBytes)
+
+    let s_int = parse_schema("\"int\"")?
+    expect_decode_err(s_int, [0x80u8], .UnexpectedEof)
+    // 5th byte has upper bits set -> overflows 32 bits
+    expect_decode_err(s_int, [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8], .InvalidVarint)
+
+    let s_long = parse_schema("\"long\"")?
+    // 10th byte > 1 -> overflows 64 bits
+    expect_decode_err(s_long, [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8], .InvalidVarint)
+
+    let s_f32 = parse_schema("\"float\"")?
+    expect_decode_err(s_f32, [0x00u8, 0x00u8], .UnexpectedEof)
+    let s_f64 = parse_schema("\"double\"")?
+    expect_decode_err(s_f64, [0x00u8, 0x00u8, 0x00u8, 0x00u8], .UnexpectedEof)
+
+    let s_str = parse_schema("\"string\"")?
+    expect_decode_err(s_str, [0x01u8], .NegativeLength) // -1
+    expect_decode_err(s_str, [0x04u8, 0xffu8, 0xfeu8], .InvalidUtf8) // len 2, invalid UTF-8
+    expect_decode_err(s_str, [0x0au8, 0x61u8], .UnexpectedEof) // len 5, only 1 byte
+
+    let s_union = parse_schema(r#"["null", "int"]"#)?
+    expect_decode_err(s_union, [0x04u8], .InvalidUnionIndex) // index 2 out of bounds
+    expect_decode_err(s_union, [0x01u8], .InvalidUnionIndex) // index -1 out of bounds
+
+    let s_enum = parse_schema(r#"{"type":"enum","name":"E","symbols":["A","B"]}"#)?
+    expect_decode_err(s_enum, [0x04u8], .InvalidEnumIndex) // index 2 out of bounds
+
+    // Negative block with wrong byte size
+    let s_arr = parse_schema(r#"{"type":"array","items":"int"}"#)?
+    expect_decode_err(s_arr, [0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8], .InvalidLength) // count=-1, byte_size=2, 1-byte int leaves 1 leftover byte
+
+    // Limits enforcement
+    let tight = Limits { max_bytes: 4, max_items: 2, max_depth: 4, max_block_count: 2 }
+    let big_str = encode(s_str, .String("12345678"))?
+    assert (try decode_with(s_str, big_str, tight)) is .Err(Error { kind: .LimitExceeded, .. })
+    let big_arr = encode(s_arr, .Array([.Int(1), .Int(2), .Int(3)]))?
+    assert (try decode_with(s_arr, big_arr, tight)) is .Err(Error { kind: .LimitExceeded, .. })
+}

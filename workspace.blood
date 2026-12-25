@@ -1,0 +1,6 @@
+/// `blood-avro` workspace: pure-Blood Apache Avro codec, schema evolution,
+/// container file support, filesystem helpers, and runnable examples.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "io", "examples"]
+}
